@@ -41,6 +41,12 @@ interface SimFile {
   status: string;
 }
 
+/** 一张卡片上的标签（`git_tag_create`） */
+interface SimTag {
+  name: string;
+  branch: string;
+}
+
 /** 画布上的卡片 */
 interface CanvasNode {
   key: string;
@@ -116,6 +122,23 @@ const dragging = ref<Payload | null>(null);
 const over = ref('');
 const fromRepo = ref(false);
 const loading = ref(false);
+
+/** 工作区状态：决定要不要显示冲突横幅 */
+const operation = ref<'none' | 'merge' | 'rebase' | 'cherry-pick'>('none');
+/** 提交信息草稿 */
+const commitMessage = ref('');
+/** 「编辑中」的卡片菜单（分支名），空表示没开 */
+const cardMenuFor = ref('');
+const cardMenuPos = ref({ x: 0, y: 0 });
+/** 标签：`git_tag_create` 只在本页记一条 */
+const tags = ref<SimTag[]>([]);
+/** 弹出输入用的小对话框（新建分支 / 打标签） */
+const askDialog = ref<{ open: boolean; kind: 'branch' | 'tag'; branch: string; value: string }>({
+  open: false,
+  kind: 'branch',
+  branch: '',
+  value: ''
+});
 
 const stageEl = ref<HTMLElement | null>(null);
 const stageW = ref(0);
@@ -306,6 +329,7 @@ interface Snapshot {
   base: Map<string, BaseState>;
   files: SimFile[];
   remotes: RemoteInfo[];
+  operation: 'none' | 'merge' | 'rebase' | 'cherry-pick';
 }
 
 async function readSnapshot(id: number): Promise<Snapshot> {
@@ -342,7 +366,8 @@ async function readSnapshot(id: number): Promise<Snapshot> {
     })),
     base: new Map(branchRes.branches.map((b) => [b.name, { commits: historyOf(b.commit), ahead: b.ahead ?? 0 }])),
     files: [...stagedList, ...changedList],
-    remotes: remoteList
+    remotes: remoteList,
+    operation: status.operation ?? 'none'
   };
 }
 
@@ -362,6 +387,7 @@ async function loadFromRepo(): Promise<void> {
     files.value = snap.files;
     remotes.value = snap.remotes;
     fetchRemote.value = snap.remotes[0]?.name ?? '';
+    operation.value = snap.operation;
     fromRepo.value = true;
     loadBoard();
   } catch {
@@ -466,7 +492,8 @@ function commitsOf(key: string): SimCommit[] {
 }
 
 function nodeHeight(key: string): number {
-  return HEAD_H + commitsOf(key).length * COMMIT_H + PAD_B;
+  const tagRow = tagsOf(key).length ? 20 : 0;
+  return HEAD_H + commitsOf(key).length * COMMIT_H + tagRow + PAD_B;
 }
 
 function clamp(v: number, lo: number, hi: number): number {
@@ -1062,6 +1089,235 @@ function buildStage(path: string, toStaged: boolean): Intent {
   };
 }
 
+/* ---------------- 右栏「工作区」：提交 / Stash ---------------- */
+
+function buildCommit(message: string): Intent {
+  return {
+    label: `提交：${message.split('\n')[0]}`,
+    tool: 'git_commit',
+    params: { message },
+    command: `git commit -m "${message.split('\n')[0]}"`,
+    effect: () => {
+      // 演示：把暂存区的文件收成一条提交，清空暂存
+      const staged = files.value.filter((f) => f.staged);
+      if (!staged.length) return;
+      const target = branchOf(selected.value) ?? branches.value.find((b) => !b.remote);
+      if (!target) return;
+      const st = base.value.get(target.name);
+      if (!st) return;
+      base.value.set(target.name, {
+        commits: [{ sha: simSha(), subject: message.split('\n')[0] ?? message }, ...st.commits],
+        ahead: st.ahead + 1
+      });
+      files.value = files.value.filter((f) => !f.staged);
+      commitMessage.value = '';
+    }
+  };
+}
+
+function buildStash(message: string, includeUntracked: boolean): Intent {
+  return {
+    label: message ? `Stash：${message}` : 'Stash 全部更改',
+    tool: 'git_stash',
+    params: { message, includeUntracked },
+    command: `git stash push${includeUntracked ? ' -u' : ''}${message ? ` -m "${message}"` : ''}`,
+    effect: () => {
+      // 演示：工作区清空
+      files.value = [];
+    }
+  };
+}
+
+function doCommit(): void {
+  const msg = commitMessage.value.trim();
+  if (!msg) {
+    ElMessage.warning('先写提交信息');
+    return;
+  }
+  if (!files.value.some((f) => f.staged)) {
+    ElMessage.warning('暂存区是空的；先把文件拖到「暂存」');
+    return;
+  }
+  propose(buildCommit(msg));
+}
+
+function doStash(): void {
+  if (!files.value.length) {
+    ElMessage.warning('工作区没有更改');
+    return;
+  }
+  propose(buildStash('', true));
+}
+
+/* ---------------- 卡片 ⋯ 菜单：检出 / 新建 / 删除 / 打标签 ---------------- */
+
+function openCardMenu(ev: MouseEvent, key: string): void {
+  ev.stopPropagation();
+  const w = 168;
+  // 远程卡只给「新建分支 / 打标签」两项；本地卡恒 5 项（检出对当前分支也显示，只是置灰）
+  const items = branchOf(key)?.remote ? 2 : 5;
+  const h = items * 30 + 8;
+  let x = ev.clientX;
+  let y = ev.clientY;
+  if (x + w > window.innerWidth) x = Math.max(4, window.innerWidth - w - 4);
+  if (y + h > window.innerHeight) y = Math.max(4, window.innerHeight - h - 4);
+  cardMenuFor.value = key;
+  cardMenuPos.value = { x, y };
+}
+
+function closeCardMenu(): void {
+  cardMenuFor.value = '';
+}
+
+function buildCheckout(name: string): Intent {
+  return {
+    label: `检出 ${name}`,
+    tool: 'git_checkout',
+    params: { branch: name },
+    command: `git switch ${name}`,
+    effect: () => {
+      selected.value = name;
+    }
+  };
+}
+
+function buildBranchCreate(name: string, startPoint?: string): Intent {
+  return {
+    label: `新建分支 ${name}${startPoint ? `（从 ${startPoint}）` : ''}`,
+    tool: 'git_branch_create',
+    params: { name, startPoint },
+    command: `git switch -c ${name}${startPoint ? ` ${startPoint}` : ''}`,
+    effect: () => {
+      // 演示：复制起点分支的提交，新卡进场
+      const src = branchOf(startPoint ?? selected.value);
+      meta.value = [...meta.value, { name, remote: false, tracking: undefined }];
+      base.value.set(name, {
+        commits: src ? src.commits.map((c) => ({ ...c })) : [],
+        ahead: 0
+      });
+      selected.value = name;
+      ensureNode(name);
+    }
+  };
+}
+
+function buildBranchDelete(name: string, force: boolean): Intent {
+  return {
+    label: `${force ? '强制删除' : '删除'}分支 ${name}`,
+    tool: force ? 'git_branch_delete_force' : 'git_branch_delete',
+    params: { name },
+    command: `git branch ${force ? '-D' : '-d'} ${name}`,
+    effect: () => {
+      meta.value = meta.value.filter((m) => m.name !== name);
+      base.value.delete(name);
+      removeNode(name);
+    }
+  };
+}
+
+function buildTagCreate(name: string, branch: string): Intent {
+  return {
+    label: `在 ${branch} 上打标签 ${name}`,
+    tool: 'git_tag_create',
+    params: { name },
+    command: `git tag ${name}`,
+    effect: () => {
+      tags.value = [...tags.value, { name, branch }];
+    }
+  };
+}
+
+function onCardMenu(cmd: string): void {
+  const key = cardMenuFor.value;
+  closeCardMenu();
+  const b = branchOf(key);
+  if (!b) return;
+
+  if (cmd === 'checkout') {
+    propose(buildCheckout(b.name));
+    return;
+  }
+  if (cmd === 'branch') {
+    askDialog.value = { open: true, kind: 'branch', branch: b.name, value: '' };
+    return;
+  }
+  if (cmd === 'tag') {
+    askDialog.value = { open: true, kind: 'tag', branch: b.name, value: '' };
+    return;
+  }
+  if (cmd === 'delete') {
+    propose(buildBranchDelete(b.name, false));
+    return;
+  }
+  if (cmd === 'delete-force') {
+    propose(buildBranchDelete(b.name, true));
+  }
+}
+
+function confirmAsk(): void {
+  const d = askDialog.value;
+  const v = d.value.trim();
+  if (!v) {
+    ElMessage.warning(d.kind === 'tag' ? '请输入标签名' : '请输入分支名');
+    return;
+  }
+  askDialog.value = { ...d, open: false };
+  if (d.kind === 'tag') propose(buildTagCreate(v, d.branch));
+  else propose(buildBranchCreate(v, d.branch));
+}
+
+/** 卡片上属于这条分支的标签 */
+function tagsOf(key: string): string[] {
+  return tags.value.filter((t) => t.branch === key).map((t) => t.name);
+}
+
+/* ---------------- 冲突收尾横幅 ---------------- */
+
+const operationLabel = computed(() => {
+  if (operation.value === 'merge') return '工作区 merge 进行中';
+  if (operation.value === 'rebase') return '工作区 rebase 进行中';
+  if (operation.value === 'cherry-pick') return '工作区 cherry-pick 进行中';
+  return '';
+});
+
+function abortTool(): string {
+  if (operation.value === 'rebase') return 'git_rebase_abort';
+  if (operation.value === 'cherry-pick') return 'git_cherry_pick_abort';
+  return 'git_merge_abort';
+}
+
+function continueTool(): string {
+  if (operation.value === 'rebase') return 'git_rebase_continue';
+  if (operation.value === 'cherry-pick') return 'git_cherry_pick_continue';
+  return 'git_merge_continue';
+}
+
+function doAbort(): void {
+  const tool = abortTool();
+  propose({
+    label: '中止当前操作',
+    tool,
+    params: {},
+    command: tool.replace('git_', 'git ').replace(/_/g, ' ').replace(' abort', ' --abort'),
+    effect: () => {
+      operation.value = 'none';
+    }
+  });
+}
+
+function doContinue(): void {
+  const tool = continueTool();
+  propose({
+    label: '完成收尾并继续',
+    tool,
+    params: {},
+    command: tool.replace('git_', 'git ').replace(/_/g, ' ').replace(' continue', ' --continue'),
+    effect: () => {
+      operation.value = 'none';
+    }
+  });
+}
+
 /* ---------------- 工具条 ---------------- */
 
 function quickPull(): void {
@@ -1264,10 +1520,20 @@ function onWindowResize(): void {
   syncStageSize();
 }
 
+/** 点画布空白 / 别处时收掉卡片菜单 */
+function onWindowClickForMenu(ev: MouseEvent): void {
+  if (!cardMenuFor.value) return;
+  const el = ev.target;
+  if (el instanceof Element && el.closest('.card-menu')) return;
+  if (el instanceof Element && el.closest('.node-more')) return;
+  closeCardMenu();
+}
+
 onMounted(() => {
   void loadFromRepo();
   ro = new ResizeObserver(() => syncStageSize());
   window.addEventListener('resize', onWindowResize);
+  window.addEventListener('click', onWindowClickForMenu, true);
   const el = stageEl.value;
   if (el) ro.observe(el);
 });
@@ -1276,6 +1542,7 @@ onBeforeUnmount(() => {
   ro?.disconnect();
   ro = null;
   window.removeEventListener('resize', onWindowResize);
+  window.removeEventListener('click', onWindowClickForMenu, true);
   window.removeEventListener('pointermove', onNodeDragMove);
   window.removeEventListener('pointermove', onLinkMove);
 });
@@ -1332,6 +1599,16 @@ onBeforeUnmount(() => {
         左栏拖分支进场 · 拉右侧圆点到另一张卡 = 合并/推送/拉取 · 拉某次提交到本地卡 = 拣选 · Fetch
         在左上按钮，对全部远程分支生效
       </span>
+    </div>
+
+    <!-- 冲突收尾横幅：工作区卡在 merge / rebase / cherry-pick 时才出现 -->
+    <div v-if="operation !== 'none'" class="op-banner">
+      <GcIcon name="shield" :size="12" />
+      <b>{{ operationLabel }}</b>
+      <span>选边要在状态页三栏里做；这里只负责继续或中止。</span>
+      <span class="spacer" />
+      <el-button size="small" @click="doAbort">中止</el-button>
+      <el-button size="small" type="primary" @click="doContinue">完成收尾并继续</el-button>
     </div>
 
     <div class="main">
@@ -1460,8 +1737,19 @@ onBeforeUnmount(() => {
               <span v-if="branchOf(n.key)?.ahead" class="ahead">↑{{ branchOf(n.key)?.ahead }}</span>
               <span v-if="selected === n.key" class="cur-tag">当前</span>
               <span v-if="receivedLabel(n.key)" class="op-flag">{{ receivedLabel(n.key) }}</span>
+              <button
+                class="node-more"
+                title="检出 / 新建分支 / 删除 / 打标签"
+                @pointerdown.stop
+                @click.stop="openCardMenu($event, n.key)"
+              >
+                ⋯
+              </button>
               <button class="node-x" title="移出画布" @click.stop="removeNode(n.key)">×</button>
             </header>
+            <div v-if="tagsOf(n.key).length" class="node-tags">
+              <span v-for="t in tagsOf(n.key)" :key="t" class="tag-chip">tag {{ t }}</span>
+            </div>
             <div class="node-commits">
               <div
                 v-for="c in commitsOf(n.key)"
@@ -1505,6 +1793,25 @@ onBeforeUnmount(() => {
       </section>
 
       <aside class="side">
+        <section class="work gc-card">
+          <div class="col-head"><b>工作区</b><span class="muted">提交 / Stash</span></div>
+          <el-input
+            v-model="commitMessage"
+            size="small"
+            type="textarea"
+            :rows="2"
+            resize="none"
+            placeholder="提交信息（只提交暂存区）"
+            class="commit-input"
+          />
+          <div class="work-actions">
+            <el-button size="small" type="primary" :disabled="!stagedFiles.length" @click="doCommit">
+              提交 {{ stagedFiles.length ? `(${stagedFiles.length})` : '' }}
+            </el-button>
+            <el-button size="small" :disabled="!files.length" @click="doStash">Stash</el-button>
+          </div>
+        </section>
+
         <section class="files gc-card">
           <div class="col-head"><b>更改与暂存</b><span class="muted">拖动换区</span></div>
           <div class="zone-label">
@@ -1611,6 +1918,52 @@ onBeforeUnmount(() => {
       @confirm="onConfirm"
       @cancel="onCancel"
     />
+
+    <!-- 卡片 ⋯ 菜单（挂 body 之外也行，这里放页内绝对定位，坐标是 client 坐标） -->
+    <Teleport to="body">
+      <ul
+        v-if="cardMenuFor"
+        class="card-menu"
+        :style="{ left: cardMenuPos.x + 'px', top: cardMenuPos.y + 'px' }"
+        @click.stop
+      >
+        <template v-if="branchOf(cardMenuFor)?.remote">
+          <li @click="onCardMenu('branch')">从它新建分支…</li>
+          <li @click="onCardMenu('tag')">打标签…</li>
+        </template>
+        <template v-else>
+          <li
+            :class="{ disabled: selected === cardMenuFor }"
+            @click="selected === cardMenuFor ? null : onCardMenu('checkout')"
+          >
+            检出（设为当前）{{ selected === cardMenuFor ? '· 已是当前' : '' }}
+          </li>
+          <li @click="onCardMenu('branch')">新建分支…</li>
+          <li @click="onCardMenu('tag')">打标签…</li>
+          <li class="danger" @click="onCardMenu('delete')">删除</li>
+          <li class="danger" @click="onCardMenu('delete-force')">强制删除</li>
+        </template>
+      </ul>
+    </Teleport>
+
+    <!-- 新建分支 / 打标签的输入 -->
+    <el-dialog
+      v-model="askDialog.open"
+      :title="askDialog.kind === 'tag' ? `在 ${askDialog.branch} 上打标签` : `从 ${askDialog.branch} 新建分支`"
+      width="380px"
+      append-to-body
+    >
+      <el-input
+        v-model="askDialog.value"
+        size="default"
+        :placeholder="askDialog.kind === 'tag' ? '标签名，如 v1.0.0' : '新分支名，如 feature/x'"
+        @keyup.enter="confirmAsk"
+      />
+      <template #footer>
+        <el-button size="small" @click="askDialog.open = false">取消</el-button>
+        <el-button size="small" type="primary" @click="confirmAsk">确定</el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
@@ -2030,7 +2383,6 @@ onBeforeUnmount(() => {
   flex: none;
 }
 .node-x {
-  margin-left: auto;
   border: 0;
   background: transparent;
   color: var(--gc-text-3);
@@ -2044,6 +2396,117 @@ onBeforeUnmount(() => {
 .node-x:hover {
   color: var(--gc-red);
   background: var(--gc-red-weak);
+}
+/* 标题栏右侧的 ⋯：检出 / 新建 / 删除 / 打标签 */
+.node-more {
+  margin-left: auto;
+  border: 0;
+  background: transparent;
+  color: var(--gc-text-3);
+  cursor: pointer;
+  font-size: 13px;
+  line-height: 1;
+  padding: 0 3px;
+  border-radius: 3px;
+  flex: none;
+}
+.node-more:hover {
+  color: var(--gc-accent-text);
+  background: var(--gc-accent-weak);
+}
+.node-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 3px 6px;
+  border-bottom: 1px solid var(--gc-line-weak);
+  height: 20px;
+  align-items: center;
+  overflow: hidden;
+}
+.tag-chip {
+  font-size: var(--gc-fs-micro);
+  color: var(--gc-amber);
+  background: var(--gc-amber-weak);
+  border-radius: 3px;
+  padding: 0 5px;
+  line-height: 15px;
+  white-space: nowrap;
+}
+/* 卡片 ⋯ 菜单：挂 body，避免被画布 overflow 裁掉 */
+.card-menu {
+  position: fixed;
+  z-index: 3000;
+  margin: 0;
+  padding: 4px 0;
+  list-style: none;
+  width: 168px;
+  background: var(--gc-card);
+  border: 1px solid var(--gc-line);
+  border-radius: 6px;
+  box-shadow: 0 8px 24px rgb(0 0 0 / 0.4);
+}
+.card-menu li {
+  padding: 6px 12px;
+  font-size: var(--gc-fs-meta);
+  color: var(--gc-text-2);
+  cursor: pointer;
+}
+.card-menu li:hover {
+  background: var(--gc-accent-weak);
+  color: var(--gc-accent-text);
+}
+.card-menu li.danger {
+  color: var(--gc-red);
+}
+.card-menu li.danger:hover {
+  background: var(--gc-red-weak);
+}
+.card-menu li.disabled {
+  color: var(--gc-text-3);
+  cursor: default;
+}
+.card-menu li.disabled:hover {
+  background: transparent;
+  color: var(--gc-text-3);
+}
+/* 冲突收尾横幅 */
+.op-banner {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  border: 1px solid var(--gc-amber-weak);
+  border-radius: 6px;
+  background: var(--gc-amber-weak);
+  color: var(--gc-amber);
+  font-size: var(--gc-fs-meta);
+}
+.op-banner b {
+  color: var(--gc-text);
+}
+.op-banner span {
+  color: var(--gc-text-3);
+}
+/* 右栏「工作区」 */
+.work {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px;
+  border: 1px solid var(--gc-line);
+  border-radius: 6px;
+  background: var(--gc-card);
+}
+.commit-input :deep(.el-textarea__inner) {
+  font-family: inherit;
+  font-size: var(--gc-fs-meta);
+}
+.work-actions {
+  display: flex;
+  gap: 6px;
 }
 .node-commits {
   padding: 0 0 7px;
