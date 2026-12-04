@@ -564,11 +564,27 @@ function onBranchCommand(cmd: string | number | object, n: BranchTreeNode): void
   const c = String(cmd);
   if (c === 'pull') pull();
   else if (c === 'push') push();
+  else if (c === 'fetch') fetchBranch(n);
   else if (c === 'checkout') checkoutNode(n);
   else if (c === 'checkout-as') openCheckoutAs(n);
   else if (c === 'merge') mergeNode(n);
   else if (c === 'delete') deleteBranch(n, false);
   else if (c === 'delete-force') deleteBranch(n, true);
+}
+
+/**
+ * 右键节点 → 抓取它的远程。
+ * `git_fetch` 只吃远程名（`git fetch --prune --no-tags <remote>`），不带分支：
+ * 远程节点取名字的第一段（origin/feature/x → origin）；本地节点优先用 upstream 的第一段。
+ * 都没有可识别的远程时，退回默认 origin。
+ */
+function fetchBranch(n: BranchTreeNode): void {
+  const b = n.branch;
+  if (!b) return;
+  const fromRemoteBranch = b.remote ? b.name.split('/')[0] : '';
+  const fromUpstream = (b.upstream ?? '').split('/')[0];
+  const remote = fromRemoteBranch || fromUpstream || 'origin';
+  void run('git_fetch', { remote });
 }
 
 const branchMenuCanDelete = computed(() =>
@@ -585,7 +601,7 @@ function openBranchMenu(ev: MouseEvent, n: BranchTreeNode): void {
   ev.preventDefault();
   ev.stopPropagation();
   const w = 168;
-  const items = n.branch?.current ? 2 : n.remote ? 2 : 4;
+  const items = n.branch?.current ? 3 : n.remote ? 3 : 5;
   const h = items * 32 + 8;
   let x = ev.clientX;
   let y = ev.clientY;
@@ -1126,6 +1142,7 @@ onUnmounted(() => {
         <template v-if="branchMenu.node.branch?.current">
           <li class="el-dropdown-menu__item" @click="runBranchMenu('pull')">拉取</li>
           <li class="el-dropdown-menu__item" @click="runBranchMenu('push')">推送</li>
+          <li class="el-dropdown-menu__item" @click="runBranchMenu('fetch')">抓取</li>
         </template>
         <template v-else>
           <li v-if="branchMenu.node.remote" class="el-dropdown-menu__item" @click="runBranchMenu('checkout-as')">
@@ -1133,6 +1150,7 @@ onUnmounted(() => {
           </li>
           <li v-else class="el-dropdown-menu__item" @click="runBranchMenu('checkout')">切换</li>
           <li class="el-dropdown-menu__item" @click="runBranchMenu('merge')">合并到当前分支</li>
+          <li class="el-dropdown-menu__item" @click="runBranchMenu('fetch')">抓取</li>
         </template>
         <template v-if="branchMenuCanDelete">
           <li class="el-dropdown-menu__item el-dropdown-menu__item--divided" @click="runBranchMenu('delete')">删除</li>

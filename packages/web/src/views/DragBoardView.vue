@@ -1,0 +1,2397 @@
+<script setup lang="ts">
+/**
+ * 拖拽页 · 可交互拦截演示
+ *
+ * 画布是卡片 + 连线：卡片从左侧候选列表拖进来，连线表示操作
+ * （本地 → 本地 = 合并，本地 → 远程 = 推送，远程 → 本地 = 拉取，提交 → 本地 = 拣选）。
+ * 每条线先在页内生成一条「意图」，经确认框拦截后才改这一页的模拟状态；
+ * 不调用任何写接口，真实仓库不受影响。
+ * 结构按真实实现预留：意图 = 工具名 + 参数 + 将执行的命令，确认后换成真实 executeTool。
+ */
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { ElMessage } from 'element-plus';
+import GcIcon from '@/components/GcIcon.vue';
+import ConfirmDialog from '@/components/ConfirmDialog.vue';
+import * as api from '@/api/client';
+import type { RemoteInfo, WritePreview } from '@/api/types';
+import { useReposStore } from '@/stores/repos';
+
+const repos = useReposStore();
+
+/* ---------------- 模拟状态 ---------------- */
+
+interface SimCommit {
+  sha: string;
+  subject: string;
+}
+
+interface SimBranch {
+  name: string;
+  remote: boolean;
+  /** 新提交在前 */
+  commits: SimCommit[];
+  /** 演示里用来说明「本地领先远程几个提交」 */
+  ahead: number;
+  tracking?: string;
+}
+
+interface SimFile {
+  path: string;
+  staged: boolean;
+  status: string;
+}
+
+/** 画布上的卡片 */
+interface CanvasNode {
+  key: string;
+  x: number;
+  y: number;
+}
+
+type EdgeKind = 'merge' | 'push' | 'pull' | 'cherry_pick';
+
+/** 一次已放行的连线操作：画布上唯一的操作事实来源 */
+interface CanvasEdge {
+  id: string;
+  from: string;
+  to: string;
+  kind: EdgeKind;
+  label: string;
+  /** 仅拣选：源提交 */
+  commit?: string;
+  /** 冗余存一份，删线后日志能独立渲染 */
+  tool?: string;
+  command?: string;
+  time?: string;
+}
+
+interface EdgeDraft {
+  from: string;
+  to: string;
+  kind: EdgeKind;
+  label: string;
+  commit?: string;
+}
+
+type Payload =
+  /** 从左栏候选列表拖出：落点决定卡片位置，不带 Git 语义 */
+  { kind: 'catalog'; name: string; remote: boolean } | { kind: 'file'; path: string; staged: boolean };
+
+/** 分支的静态信息：名字、远程、tracking。提交与 ahead 由重放算出来 */
+interface BranchMeta {
+  name: string;
+  remote: boolean;
+  tracking?: string;
+}
+
+/** 基准快照：接口读到的提交。只被 fetch 改写，不被连线操作改写 */
+interface BaseState {
+  commits: SimCommit[];
+  ahead: number;
+}
+
+const meta = ref<BranchMeta[]>([]);
+const base = ref<Map<string, BaseState>>(new Map());
+/** 已放行的连线操作，按发生顺序；画布与日志都由它推导 */
+const ops = ref<CanvasEdge[]>([]);
+/** fetch 与「被取消的拦截」：不参与重放，只进日志 */
+interface SideEvent {
+  id: number;
+  time: string;
+  blocked: boolean;
+  label: string;
+  tool: string;
+  command: string;
+  detail: string;
+}
+const events = ref<SideEvent[]>([]);
+
+/** 画布卡片：只存位置 */
+const nodes = ref<CanvasNode[]>([]);
+
+const query = ref('');
+const files = ref<SimFile[]>([]);
+const selected = ref('');
+const dragging = ref<Payload | null>(null);
+const over = ref('');
+const fromRepo = ref(false);
+const loading = ref(false);
+
+const stageEl = ref<HTMLElement | null>(null);
+const stageW = ref(0);
+const stageH = ref(0);
+
+const NODE_W = 240;
+const HEAD_H = 28;
+const COMMIT_H = 22;
+const PAD_B = 7;
+
+/* ---------------- 重放：base + ops → 画布上看到的分支 ---------------- */
+
+type WorkMap = Map<string, BaseState>;
+
+function cloneBase(): WorkMap {
+  const out: WorkMap = new Map();
+  for (const [name, st] of base.value) {
+    out.set(name, { commits: st.commits.map((c) => ({ ...c })), ahead: st.ahead });
+  }
+  return out;
+}
+
+function workOf(work: WorkMap, name: string): BaseState | undefined {
+  return work.get(name);
+}
+
+/** 把一条操作作用到 work 上。和真实工具语义一致，但只改内存 */
+function applyOp(work: WorkMap, op: CanvasEdge): void {
+  const from = workOf(work, op.from);
+  const to = workOf(work, op.to);
+  if (!from || !to) return;
+
+  if (op.kind === 'cherry_pick') {
+    const src = op.commit ? from.commits.find((c) => c.sha === op.commit) : undefined;
+    const subject = src?.subject ?? op.commit ?? '';
+    to.commits = [{ sha: `pick-${op.id}`, subject: `pick ${op.commit ?? ''} ${subject}` }, ...to.commits];
+    to.ahead += 1;
+    return;
+  }
+
+  if (op.kind === 'push') {
+    // 推送＝把这个时间点源分支的提交复制到目标
+    to.commits = from.commits.map((c) => ({ ...c }));
+    from.ahead = 0;
+    return;
+  }
+
+  // merge / pull：把源独有提交带进目标，加一条合并提交
+  const existing = new Set(to.commits.map((c) => c.sha));
+  const incoming = from.commits.filter((c) => !existing.has(c.sha));
+  const merge: SimCommit = {
+    sha: `merge-${op.id}`,
+    subject: op.kind === 'pull' ? `Merge ${op.from} into ${op.to}` : `Merge branch '${op.from}' into ${op.to}`
+  };
+  to.commits = [merge, ...incoming, ...to.commits];
+  to.ahead += incoming.length + 1;
+}
+
+/** 画布上显示的分支：元信息 + 重放结果 */
+const branches = computed<SimBranch[]>(() => {
+  const work = cloneBase();
+  for (const op of ops.value) applyOp(work, op);
+  return meta.value.map((m) => {
+    const st = work.get(m.name);
+    return {
+      name: m.name,
+      remote: m.remote,
+      tracking: m.tracking,
+      commits: st?.commits ?? [],
+      ahead: st?.ahead ?? 0
+    };
+  });
+});
+
+/** 连线就是操作列表，不再单独存一份 */
+const edges = computed(() => ops.value);
+
+const byName = computed(() => new Map(branches.value.map((b) => [b.name, b])));
+const current = computed(() => branches.value.find((b) => b.name === selected.value) ?? null);
+const stagedFiles = computed(() => files.value.filter((f) => f.staged));
+const changedFiles = computed(() => files.value.filter((f) => !f.staged));
+const nodeKeys = computed(() => new Set(nodes.value.map((n) => n.key)));
+/** 真实远程列表：Fetch 按钮据此决定抓哪个 */
+const remotes = ref<RemoteInfo[]>([]);
+const fetchRemote = ref('');
+
+const catalogGroups = computed(() => {
+  const q = query.value.trim().toLowerCase();
+  const keep = (b: SimBranch): boolean => !q || b.name.toLowerCase().includes(q);
+  const groups: { key: string; title: string; items: SimBranch[] }[] = [];
+  const locals = branches.value.filter((b) => !b.remote && keep(b));
+  if (locals.length) groups.push({ key: 'local', title: '本地', items: locals });
+  const remoteMap = new Map<string, SimBranch[]>();
+  for (const r of branches.value.filter((b) => b.remote && keep(b))) {
+    const g = r.name.split('/')[0] ?? 'origin';
+    remoteMap.set(g, [...(remoteMap.get(g) ?? []), r]);
+  }
+  for (const [g, items] of remoteMap) groups.push({ key: `remote:${g}`, title: `远程 · ${g}`, items });
+  return groups;
+});
+
+/* ---------------- 数据装载 ---------------- */
+
+let shaSeq = 0;
+function simSha(): string {
+  shaSeq += 1;
+  return `s${String(100000 + shaSeq).slice(-6)}`;
+}
+
+function shortSha(s: string): string {
+  return s.slice(0, 7);
+}
+
+function seedSample(): void {
+  shaSeq = 0;
+  const sample: Array<{ name: string; remote: boolean; tracking?: string; ahead: number; commits: SimCommit[] }> = [
+    {
+      name: 'origin/main',
+      remote: true,
+      ahead: 0,
+      commits: [
+        { sha: 'c0a3e12', subject: '发布 1.4.0' },
+        { sha: 'b71d9c4', subject: '修复登录超时' },
+        { sha: 'a10f3b8', subject: '初始化仓库' }
+      ]
+    },
+    {
+      name: 'origin/feature/search',
+      remote: true,
+      ahead: 0,
+      commits: [
+        { sha: 'f20c7d1', subject: '搜索：补空态' },
+        { sha: 'f11a2b3', subject: '搜索：结果高亮' },
+        { sha: 'a10f3b8', subject: '初始化仓库' }
+      ]
+    },
+    {
+      name: 'main',
+      remote: false,
+      ahead: 0,
+      tracking: 'origin/main',
+      commits: [
+        { sha: 'c0a3e12', subject: '发布 1.4.0' },
+        { sha: 'b71d9c4', subject: '修复登录超时' },
+        { sha: 'a10f3b8', subject: '初始化仓库' }
+      ]
+    },
+    {
+      name: 'feature/search',
+      remote: false,
+      ahead: 2,
+      tracking: 'origin/feature/search',
+      commits: [
+        { sha: 'f20c7d1', subject: '搜索：补空态' },
+        { sha: 'f11a2b3', subject: '搜索：结果高亮' },
+        { sha: 'a10f3b8', subject: '初始化仓库' }
+      ]
+    },
+    {
+      name: 'hotfix/login',
+      remote: false,
+      ahead: 1,
+      commits: [
+        { sha: 'h31b8e0', subject: '登录：兜底提示' },
+        { sha: 'c0a3e12', subject: '发布 1.4.0' },
+        { sha: 'b71d9c4', subject: '修复登录超时' },
+        { sha: 'a10f3b8', subject: '初始化仓库' }
+      ]
+    }
+  ];
+  meta.value = sample.map(({ name, remote, tracking }) => ({ name, remote, tracking }));
+  base.value = new Map(sample.map((b) => [b.name, { commits: b.commits, ahead: b.ahead }]));
+  files.value = [
+    { path: 'packages/web/src/views/DragBoardView.vue', staged: false, status: 'M' },
+    { path: 'packages/web/src/App.vue', staged: false, status: 'M' },
+    { path: 'packages/web/src/router.ts', staged: false, status: 'M' },
+    { path: 'packages/web/src/utils/icons.ts', staged: true, status: 'A' }
+  ];
+  remotes.value = [{ name: 'origin', fetchUrl: 'git@example.com:acme/demo.git', pushUrl: null }];
+  fetchRemote.value = 'origin';
+  fromRepo.value = false;
+  loadBoard();
+}
+
+/** 一次仓库快照：分支、提交图、工作区、远程。fetch 之后重读也用这套 */
+interface Snapshot {
+  meta: BranchMeta[];
+  base: Map<string, BaseState>;
+  files: SimFile[];
+  remotes: RemoteInfo[];
+}
+
+async function readSnapshot(id: number): Promise<Snapshot> {
+  const [branchRes, status, graph, remoteList] = await Promise.all([
+    api.listBranches(id),
+    api.getStatus(id),
+    api.getBranchGraph(id, { maxNodes: 200 }).catch(() => null),
+    api.listRemotes(id).catch(() => [] as RemoteInfo[])
+  ]);
+  const subjectOf = new Map((graph?.nodes ?? []).map((n) => [n.sha, n.message.split('\n')[0] ?? '']));
+  const parentsOf = new Map((graph?.nodes ?? []).map((n) => [n.sha, n.parents]));
+
+  // 从某个 tip 沿第一父提交往回走，取最近几条真实提交
+  function historyOf(tipSha: string, limit = 5): SimCommit[] {
+    const out: SimCommit[] = [];
+    let cur: string | undefined = tipSha;
+    while (cur && out.length < limit) {
+      out.push({ sha: shortSha(cur), subject: subjectOf.get(cur) || `(无说明) ${shortSha(cur)}` });
+      cur = parentsOf.get(cur)?.[0];
+    }
+    return out.length ? out : [{ sha: shortSha(tipSha), subject: `HEAD · ${shortSha(tipSha)}` }];
+  }
+
+  const stagedList = status.staged.map((f) => ({ path: f.path, staged: true, status: f.indexStatus || 'M' }));
+  const changedList = [
+    ...status.unstaged.map((f) => ({ path: f.path, staged: false, status: f.workTreeStatus || 'M' })),
+    ...status.untracked.map((p) => ({ path: p, staged: false, status: '?' }))
+  ];
+  return {
+    meta: branchRes.branches.map((b) => ({
+      name: b.name,
+      remote: b.remote,
+      tracking: b.upstream ?? undefined
+    })),
+    base: new Map(branchRes.branches.map((b) => [b.name, { commits: historyOf(b.commit), ahead: b.ahead ?? 0 }])),
+    files: [...stagedList, ...changedList],
+    remotes: remoteList
+  };
+}
+
+/** 有真实仓库时，用它的分支名 / 文件路径铺候选与卡片内容（只读） */
+async function loadFromRepo(): Promise<void> {
+  const id = repos.currentId;
+  if (id === null) {
+    seedSample();
+    return;
+  }
+  loading.value = true;
+  try {
+    const snap = await readSnapshot(id);
+    shaSeq = 0;
+    meta.value = snap.meta;
+    base.value = snap.base;
+    files.value = snap.files;
+    remotes.value = snap.remotes;
+    fetchRemote.value = snap.remotes[0]?.name ?? '';
+    fromRepo.value = true;
+    loadBoard();
+  } catch {
+    seedSample();
+    ElMessage.warning('读取真实仓库失败，已切到示例数据');
+  } finally {
+    loading.value = false;
+  }
+}
+
+/**
+ * 演示版「fetch 之后刷新页面分支数据」。
+ *
+ * 不调后端：把每个属于该远程的分支在 base 上模拟成「远程多了一条新提交」，
+ * 同时让跟踪它的本地分支落后数 +1。因为提交与 ahead 都是 base 重放出来的，
+ * 改完 base 页面会自动重算——远程卡片多一条提交、本地卡片的 ↓ 变大。
+ * 已经放行的连线（ops）保持不变，会在新的 base 上重新重放。
+ */
+function simulateFetch(remote: string): void {
+  const next = new Map(base.value);
+  let touched = 0;
+  for (const m of meta.value) {
+    if (!m.remote || !m.name.startsWith(`${remote}/`)) continue;
+    const st = next.get(m.name);
+    if (!st) continue;
+    next.set(m.name, {
+      commits: [{ sha: simSha(), subject: `远程新提交 ${st.commits.length}` }, ...st.commits],
+      ahead: st.ahead
+    });
+    touched += 1;
+  }
+  if (!touched) {
+    ElMessage.warning(`${remote} 下没有可更新的远程分支`);
+    return;
+  }
+  base.value = next;
+}
+
+/* ---------------- 画布持久化（按仓库分 key，切回来还在） ---------------- */
+
+const STORE_PREFIX = 'gc-drag-board:';
+
+function storeKey(): string {
+  return STORE_PREFIX + (repos.current?.path || 'sample');
+}
+
+function loadBoard(): void {
+  nodes.value = [];
+  ops.value = [];
+  events.value = [];
+  try {
+    const raw = sessionStorage.getItem(storeKey());
+    if (!raw) return;
+    const data = JSON.parse(raw) as {
+      v?: number;
+      nodes?: CanvasNode[];
+      ops?: CanvasEdge[];
+      events?: SideEvent[];
+    };
+    // v1 只有 nodes/edges，里面可能带已废弃的 fetch 边；直接丢弃重建
+    if (data?.v !== 2) return;
+    const names = new Set(meta.value.map((m) => m.name));
+    nodes.value = (data.nodes ?? [])
+      .filter((n) => n && names.has(n.key))
+      .map((n) => ({ key: n.key, x: Number(n.x) || 0, y: Number(n.y) || 0 }));
+    const keys = new Set(nodes.value.map((n) => n.key));
+    ops.value = (data.ops ?? []).filter((o) => o && keys.has(o.from) && keys.has(o.to));
+    events.value = (data.events ?? []).filter((e) => Boolean(e));
+    // id 要接在恢复的数据之后，避免新建的线与旧线撞号
+    edgeSeq = ops.value.reduce((m, o) => Math.max(m, Number(String(o.id).replace(/\D/g, '')) || 0), 0);
+    logSeq = events.value.reduce((m, e) => Math.max(m, Number(e.id) || 0), 0);
+  } catch {
+    /* 解析失败就当空画布 */
+  }
+}
+
+function saveBoard(): void {
+  try {
+    sessionStorage.setItem(
+      storeKey(),
+      JSON.stringify({ v: 2, nodes: nodes.value, ops: ops.value, events: events.value })
+    );
+  } catch {
+    /* sessionStorage 不可用时只留在内存 */
+  }
+}
+
+watch([nodes, ops, events], saveBoard, { deep: true });
+
+/* ---------------- 卡片 ---------------- */
+
+function nodeOf(key: string): CanvasNode | undefined {
+  return nodes.value.find((n) => n.key === key);
+}
+
+function branchOf(key: string): SimBranch | undefined {
+  return byName.value.get(key);
+}
+
+function commitsOf(key: string): SimCommit[] {
+  return branchOf(key)?.commits ?? [];
+}
+
+function nodeHeight(key: string): number {
+  return HEAD_H + commitsOf(key).length * COMMIT_H + PAD_B;
+}
+
+function clamp(v: number, lo: number, hi: number): number {
+  if (hi < lo) return lo;
+  return Math.min(Math.max(v, lo), hi);
+}
+
+/** 依次找空位：三列错开，避免新卡片完全叠在一起 */
+function nextFreeSpot(): { x: number; y: number } {
+  const stepX = 270;
+  const stepY = 96;
+  for (let i = 0; i < 40; i++) {
+    const x = 16 + (i % 3) * stepX;
+    const y = 14 + Math.floor(i / 3) * stepY;
+    const hit = nodes.value.some((n) => Math.abs(n.x - x) < 60 && Math.abs(n.y - y) < 50);
+    if (!hit) return { x, y };
+  }
+  return { x: 16 + (nodes.value.length % 3) * stepX, y: 14 + nodes.value.length * 24 };
+}
+
+/** 卡片上加一张：不是 Git 操作，所以不弹确认、不记拦截 */
+function addNodeAt(name: string, x: number, y: number): void {
+  if (nodeKeys.value.has(name)) return;
+  const b = branchOf(name);
+  if (!b) return;
+  const h = HEAD_H + b.commits.length * COMMIT_H + PAD_B;
+  nodes.value.push({
+    key: name,
+    x: clamp(x, 0, stageW.value - NODE_W),
+    y: clamp(y, 0, stageH.value - h)
+  });
+  if (!selected.value && !b.remote) selected.value = name;
+}
+
+function ensureNode(name: string): void {
+  if (nodeKeys.value.has(name)) return;
+  const spot = nextFreeSpot();
+  addNodeAt(name, spot.x, spot.y);
+}
+
+/** 删卡片：连带删掉所有经过它的操作，目标卡片的提交由重放自动回退 */
+function removeNode(key: string): void {
+  ops.value = ops.value.filter((o) => o.from !== key && o.to !== key);
+  if (selected.value === key) selected.value = '';
+  // 悬停/待接状态里若指向这张卡也要收掉
+  if (link.value && (link.value.from === key || link.value.hover === key)) cancelPin();
+  nodes.value = nodes.value.filter((n) => n.key !== key);
+}
+
+/** 卡片头部的小标记：它作为目标收到的最近一次操作 */
+function receivedLabel(key: string): string {
+  const last = [...ops.value].reverse().find((o) => o.to === key);
+  return last ? `已${last.label}` : '';
+}
+
+/** 从画布上撤掉一条线：只是把这条操作从序列里去掉，其余全部重放 */
+function removeEdge(id: string): void {
+  const op = ops.value.find((o) => o.id === id);
+  ops.value = ops.value.filter((o) => o.id !== id);
+  if (hoverEdgeId.value === id) hoverEdgeId.value = '';
+  if (op) ElMessage.info(`已撤掉「${op.label}」，目标卡片的提交和右侧记录一起回退`);
+}
+
+/** 悬停在哪条线上：命中时把线中点的标签换成 × */
+const hoverEdgeId = ref('');
+let hoverHideTimer: ReturnType<typeof setTimeout> | null = null;
+
+function clearHoverTimer(): void {
+  if (hoverHideTimer) {
+    clearTimeout(hoverHideTimer);
+    hoverHideTimer = null;
+  }
+}
+
+/** 指针进入某条线的命中区 */
+function onEdgeHover(id: string): void {
+  // 正在拉线时不做删除交互，避免和拖动抢指针
+  if (link.value?.armed) return;
+  clearHoverTimer();
+  hoverEdgeId.value = id;
+}
+
+/** 离开连线命中区：稍等再隐，避免在相邻边的间隙里闪烁 */
+function onEdgeLeave(): void {
+  clearHoverTimer();
+  hoverHideTimer = setTimeout(() => {
+    hoverEdgeId.value = '';
+  }, 120);
+}
+
+/** 指针停在 × 上：保持显示 */
+function onDeleteHover(): void {
+  clearHoverTimer();
+}
+
+function onDeleteClick(id: string): void {
+  clearHoverTimer();
+  removeEdge(id);
+}
+
+/* ---------------- 卡片拖动 / 拉线 ---------------- */
+
+interface NodeDrag {
+  key: string;
+  dx: number;
+  dy: number;
+}
+
+interface LinkDrag {
+  from: string;
+  commit?: string;
+  /** 起点（画布坐标） */
+  sx: number;
+  sy: number;
+  /** 当前点（画布坐标） */
+  x: number;
+  y: number;
+  hover: string;
+  /** 提交行要走过阈值才算拉线，否则当点击 */
+  armed: boolean;
+  /** true：松手后线留在待接状态，等下一次点击选目标（点选接法） */
+  pin: boolean;
+  client0: { x: number; y: number };
+}
+
+const movingKey = ref('');
+const link = ref<LinkDrag | null>(null);
+const nodeDrag = ref<NodeDrag | null>(null);
+
+function stagePoint(clientX: number, clientY: number): { x: number; y: number } {
+  const r = stageEl.value?.getBoundingClientRect();
+  if (!r) return { x: 0, y: 0 };
+  return { x: clientX - r.left, y: clientY - r.top };
+}
+
+function beginNodeDrag(ev: PointerEvent, n: CanvasNode): void {
+  if (ev.button !== 0) return;
+  const p = stagePoint(ev.clientX, ev.clientY);
+  nodeDrag.value = { key: n.key, dx: p.x - n.x, dy: p.y - n.y };
+  movingKey.value = n.key;
+  window.addEventListener('pointermove', onNodeDragMove);
+  window.addEventListener('pointerup', endNodeDrag, { once: true });
+}
+
+function onNodeDragMove(ev: PointerEvent): void {
+  const d = nodeDrag.value;
+  if (!d) return;
+  const n = nodeOf(d.key);
+  if (!n) return;
+  const p = stagePoint(ev.clientX, ev.clientY);
+  n.x = clamp(p.x - d.dx, 0, stageW.value - NODE_W);
+  n.y = clamp(p.y - d.dy, 0, stageH.value - nodeHeight(d.key));
+}
+
+function endNodeDrag(): void {
+  nodeDrag.value = null;
+  movingKey.value = '';
+  window.removeEventListener('pointermove', onNodeDragMove);
+}
+
+/** 出线口：卡片右缘中点（不区分方向，边会自己挑侧） */
+function portPoint(key: string): { x: number; y: number } {
+  const n = nodeOf(key);
+  if (!n) return { x: 0, y: 0 };
+  return { x: n.x + NODE_W, y: n.y + nodeHeight(key) / 2 };
+}
+
+function beginLink(ev: PointerEvent, key: string, commit?: SimCommit): void {
+  if (ev.button !== 0) return;
+  ev.stopPropagation();
+  const p = portPoint(key);
+  link.value = {
+    from: key,
+    commit: commit?.sha,
+    sx: p.x,
+    sy: p.y,
+    x: p.x,
+    y: p.y,
+    hover: '',
+    // 只有出线口一按下就算「已起线」；提交行要先移动过阈值，避免和点击冲突
+    armed: !commit,
+    pin: false,
+    client0: { x: ev.clientX, y: ev.clientY }
+  };
+  window.addEventListener('pointermove', onLinkMove);
+  window.addEventListener('pointerup', endLink, { once: true });
+}
+
+/**
+ * 点选接法：轻点出线口不拖动时，松手后线留在「待接」状态，
+ * 再点任意目标卡片即完成。触控和「不知道要拖」的人都靠这条。
+ */
+function pendingLink(): boolean {
+  return Boolean(link.value?.armed && link.value?.pin);
+}
+
+function onNodeClick(key: string): void {
+  const l = link.value;
+  if (l?.armed && l.pin) {
+    if (l.from === key) {
+      cancelPin();
+      return;
+    }
+    if (canLink(l, key)) {
+      const intent = intentFor(l, key);
+      cancelPin();
+      if (intent) propose(intent);
+      return;
+    }
+    ElMessage.warning(pickHint(key));
+    return;
+  }
+  if (branchOf(key)?.remote) return;
+  selected.value = key;
+}
+
+function cancelPin(): void {
+  link.value = null;
+  window.removeEventListener('pointermove', onLinkMove);
+}
+
+/** 接不上时给一句人话，而不是静默失败 */
+function pickHint(target: string): string {
+  const l = link.value;
+  const from = l ? branchOf(l.from) : undefined;
+  if (!from) return '这个方向接不上';
+  const to = branchOf(target);
+  if (!to) return '这个方向接不上';
+  if (l?.commit) return '提交只能拣选到本地分支';
+  if (from.remote && to.remote) return '远程分支不能连远程分支；拉取请连到本地分支';
+  return '这个方向接不上';
+}
+
+function onLinkMove(ev: PointerEvent): void {
+  const l = link.value;
+  if (!l) return;
+  if (!l.armed) {
+    const far = Math.hypot(ev.clientX - l.client0.x, ev.clientY - l.client0.y) > 4;
+    if (!far) return;
+    l.armed = true;
+  }
+  const p = stagePoint(ev.clientX, ev.clientY);
+  l.x = p.x;
+  l.y = p.y;
+  const el = document.elementFromPoint(ev.clientX, ev.clientY);
+  const hit = (el?.closest('[data-node-key]') as HTMLElement | null)?.dataset.nodeKey ?? '';
+  l.hover = hit && canLink(l, hit) ? hit : '';
+}
+
+/** 这条线能不能落到 target */
+function canLink(l: { from: string; commit?: string }, target: string): boolean {
+  if (!target || l.from === target) return false;
+  const from = branchOf(l.from);
+  const to = branchOf(target);
+  if (!from || !to) return false;
+  // 提交只能拣选到本地分支
+  if (l.commit) return !to.remote;
+  // 远程只接本地（拉取）；本地可接本地（合并）或远程（推送）
+  if (from.remote) return !to.remote;
+  return true;
+}
+
+/** 模板里判断某个卡片此刻是否是可落点 */
+function linkOk(key: string): boolean {
+  const l = link.value;
+  return Boolean(l?.armed) && canLink(l!, key);
+}
+
+function linkBad(key: string): boolean {
+  const l = link.value;
+  if (!l?.armed) return false;
+  return l.from !== key && !canLink(l, key);
+}
+
+/** 画布空白处按下：待接状态取消；否则只是取消当前分支选中 */
+function onStagePointerDown(ev: PointerEvent): void {
+  // 点到卡片/端口/提交行时不走这里（它们各自 stopPropagation），双保险
+  const el = ev.target as Element | null;
+  if (el?.closest('.node')) return;
+  if (pendingLink()) {
+    cancelPin();
+    ElMessage.info('已取消这条线');
+    return;
+  }
+  selected.value = '';
+}
+
+function endLink(ev: PointerEvent): void {
+  const l = link.value;
+  window.removeEventListener('pointermove', onLinkMove);
+  if (!l || !l.armed) {
+    link.value = null;
+    return;
+  }
+
+  const el = document.elementFromPoint(ev.clientX, ev.clientY);
+  const nodeHit = (el?.closest('[data-node-key]') as HTMLElement | null)?.dataset.nodeKey ?? '';
+  if (nodeHit && canLink(l, nodeHit)) {
+    link.value = null;
+    const intent = intentFor(l, nodeHit);
+    if (intent) propose(intent);
+    return;
+  }
+
+  // 只点了一下、没拖到任何卡片：转成「待接」状态，等下一次点击选目标
+  const moved = Math.hypot(ev.clientX - l.client0.x, ev.clientY - l.client0.y) > 4;
+  if (!moved) {
+    if (l.commit) {
+      l.pin = true;
+      l.hover = '';
+      ElMessage.info(`已拿起提交 ${l.commit} 的线，点一张本地分支卡片接上`);
+      return;
+    }
+    l.pin = true;
+    l.hover = '';
+    ElMessage.info(`已拿起 ${l.from} 的线，点一张卡片接上；点空白处取消`);
+    return;
+  }
+
+  // 拖过但又落在非法位置：线消失，不留痕
+  link.value = null;
+}
+
+/** 由一条线推导意图 */
+function intentFor(l: { from: string; commit?: string }, target: string): Intent | null {
+  const from = branchOf(l.from);
+  const to = branchOf(target);
+  if (!from || !to) return null;
+  if (l.commit) {
+    const c = from.commits.find((x) => x.sha === l.commit);
+    if (!c) return null;
+    return buildCherryPick({ sha: c.sha, subject: c.subject, branch: from.name }, to.name);
+  }
+  if (from.remote) return buildPull(from.name, to.name);
+  if (to.remote) return buildPush(from.name, to.name);
+  return buildMerge(from.name, to.name);
+}
+
+/* ---------------- 拦截与操作记录 ---------------- */
+
+type Intent = {
+  label: string;
+  tool: string;
+  params: Record<string, unknown>;
+  command: string;
+  /** 放行后压进 ops 的一条操作；暂存这类文件操作没有 */
+  op?: Omit<CanvasEdge, 'id' | 'time' | 'tool' | 'command'>;
+  /** 不产生连线的副作用（暂存 / fetch）。可以是异步 */
+  effect?: () => void | Promise<void>;
+};
+
+interface LogRow {
+  id: string;
+  time: string;
+  blocked: boolean;
+  label: string;
+  tool: string;
+  command: string;
+  detail: string;
+  /** 有值说明这行来自一条画布连线，可以点 × 撤掉 */
+  edgeId?: string;
+}
+
+const pending = ref<Intent | null>(null);
+const confirmVisible = ref(false);
+let logSeq = 0;
+let edgeSeq = 0;
+
+/**
+ * 日志是派生的：每条已放行的连线一行（可撤），加上 fetch 与被取消的拦截。
+ * 删线 / 删节点后这几行会自动消失，不需要另外清理。
+ */
+const logs = computed<LogRow[]>(() => {
+  const fromOps: LogRow[] = ops.value.map((op) => ({
+    id: op.id,
+    time: op.time ?? '',
+    blocked: false,
+    label: labelOfOp(op),
+    tool: op.tool ?? toolOfKind(op.kind),
+    command: op.command ?? '',
+    detail: '已放行（只改本页模拟状态）',
+    edgeId: op.id
+  }));
+  const side: LogRow[] = events.value.map((e) => ({
+    id: `ev${e.id}`,
+    time: e.time,
+    blocked: e.blocked,
+    label: e.label,
+    tool: e.tool,
+    command: e.command,
+    detail: e.detail
+  }));
+  // 时间倒序；同一秒内用 id 兜底
+  return [...fromOps, ...side].sort((a, b) => {
+    if (a.time !== b.time) return a.time < b.time ? 1 : -1;
+    return a.id < b.id ? 1 : -1;
+  });
+});
+
+function labelOfOp(op: CanvasEdge): string {
+  if (op.kind === 'cherry_pick') return `把 ${op.commit ?? ''} 拣选到 ${op.to}`;
+  if (op.kind === 'push') return `把 ${op.from} 推送到 ${op.to}`;
+  if (op.kind === 'pull') return `把 ${op.from} 拉取到 ${op.to}`;
+  return `把 ${op.from} 合并进 ${op.to}`;
+}
+
+function toolOfKind(kind: EdgeKind): string {
+  if (kind === 'cherry_pick') return 'git_cherry_pick';
+  if (kind === 'push') return 'git_push';
+  if (kind === 'pull') return 'git_pull';
+  return 'git_merge';
+}
+
+const preview = computed<WritePreview | null>(() =>
+  pending.value
+    ? {
+        dryRun: true,
+        command: pending.value.command,
+        args: [],
+        risk: 'write'
+      }
+    : null
+);
+
+/**
+ * 确认框的补充说明。整页仍是演示沙盘，确认后只改页内数据。
+ */
+const confirmNote = computed(() => {
+  const p = pending.value;
+  if (!p) return '';
+  if (p.tool === 'git_fetch') {
+    return `演示拦截：确认后在页内模拟「${p.label}」，远程分支会多一条新提交；不动仓库。`;
+  }
+  return `演示拦截：确认后只在网页里模拟「${p.label}」，不会真的执行。`;
+});
+
+const covered = computed(() => {
+  const seen = new Set(logs.value.filter((l) => !l.blocked).map((l) => l.tool));
+  return [
+    { tool: 'git_fetch', label: 'Fetch' },
+    { tool: 'git_pull', label: 'Pull' },
+    { tool: 'git_push', label: 'Push' },
+    { tool: 'git_merge', label: 'Merge' },
+    { tool: 'git_cherry_pick', label: 'Cherry-pick' },
+    { tool: 'git_add', label: '暂存' },
+    { tool: 'git_unstage', label: '取消暂存' }
+  ].map((o) => ({ ...o, touched: seen.has(o.tool) }));
+});
+
+function now(): string {
+  return new Date().toLocaleTimeString('zh-CN', { hour12: false });
+}
+
+function propose(intent: Intent): void {
+  pending.value = intent;
+  confirmVisible.value = true;
+}
+
+async function onConfirm(): Promise<void> {
+  const intent = pending.value;
+  confirmVisible.value = false;
+  pending.value = null;
+  if (!intent) return;
+  if (intent.op) {
+    ops.value.push({
+      id: `e${++edgeSeq}`,
+      time: now(),
+      tool: intent.tool,
+      command: intent.command,
+      ...intent.op
+    });
+    ElMessage.success('演示已放行，真实仓库未受影响');
+    return;
+  }
+  // 不产生连线的操作（暂存 / fetch）：先落副作用，再记日志
+  await intent.effect?.();
+  events.value.unshift({
+    id: ++logSeq,
+    time: now(),
+    blocked: false,
+    label: intent.label,
+    tool: intent.tool,
+    command: intent.command,
+    detail: intent.tool === 'git_fetch' ? '已放行（页内更新了远程分支数据）' : '已放行（只改本页模拟状态）'
+  });
+  ElMessage.success('演示已放行，真实仓库未受影响');
+}
+
+function onCancel(): void {
+  const intent = pending.value;
+  confirmVisible.value = false;
+  pending.value = null;
+  if (!intent) return;
+  events.value.unshift({
+    id: ++logSeq,
+    time: now(),
+    blocked: true,
+    label: intent.label,
+    tool: intent.tool,
+    command: intent.command,
+    detail: '已拦截（没有任何改动）'
+  });
+}
+
+function clearBoard(): void {
+  nodes.value = [];
+  ops.value = [];
+  events.value = [];
+  selected.value = '';
+  if (pendingLink()) cancelPin();
+  try {
+    sessionStorage.removeItem(storeKey());
+  } catch {
+    /* ignore */
+  }
+  ElMessage.info('画布已清空，真实仓库未受影响');
+}
+
+/* ---------------- 意图构造（工具名与真实实现一致） ---------------- */
+
+function buildMerge(fromName: string, intoName: string): Intent {
+  return {
+    label: `把 ${fromName} 合并进 ${intoName}`,
+    tool: 'git_merge',
+    params: { branch: fromName, into: intoName },
+    command: `git switch ${intoName} && git merge ${fromName}`,
+    op: { from: fromName, to: intoName, kind: 'merge', label: '合并' }
+  };
+}
+
+function buildCherryPick(p: { sha: string; subject: string; branch: string }, targetName: string): Intent {
+  return {
+    label: `把 ${p.sha}（${p.subject}）拣选到 ${targetName}`,
+    tool: 'git_cherry_pick',
+    params: { commit: p.sha, into: targetName },
+    command: `git switch ${targetName} && git cherry-pick ${p.sha}`,
+    op: { from: p.branch, to: targetName, kind: 'cherry_pick', label: '拣选', commit: p.sha }
+  };
+}
+
+function buildPull(remoteName: string, localName: string): Intent {
+  const remote = remoteName.split('/')[0] ?? 'origin';
+  const branch = remoteName.split('/').slice(1).join('/');
+  return {
+    label: `把 ${remoteName} 拉取并合并到 ${localName}`,
+    tool: 'git_pull',
+    params: { remote, branch, into: localName },
+    command: `git switch ${localName} && git pull ${remote} ${branch}`,
+    op: { from: remoteName, to: localName, kind: 'pull', label: '拉取' }
+  };
+}
+
+function buildPush(localName: string, remoteName: string): Intent {
+  const remote = remoteName.split('/')[0] ?? 'origin';
+  const remoteBranch = remoteName.split('/').slice(1).join('/');
+  return {
+    label: `把 ${localName} 推送到 ${remoteName}`,
+    tool: 'git_push',
+    params: { remote, branch: localName, to: remoteBranch },
+    command: `git push ${remote} ${localName}:${remoteBranch}`,
+    op: { from: localName, to: remoteName, kind: 'push', label: '推送' }
+  };
+}
+
+/**
+ * 抓取是一元操作：更新整个 `<remote>/*` 的远程跟踪引用，没有「另一端」。
+ * 所以它不进画布，只做工具条按钮。
+ *
+ * 演示版：不调后端，但会像真的 fetch 一样更新页面上的分支数据
+ * （远程分支多一条新提交、跟踪它的本地分支落后数变化），
+ * 已放行的连线保持不变并在新数据上重新重放。
+ */
+function buildFetch(remote: string): Intent {
+  return {
+    label: `抓取 ${remote}，更新远程跟踪引用`,
+    tool: 'git_fetch',
+    params: { remote },
+    command: `git fetch --prune --no-tags ${remote}`,
+    effect: () => simulateFetch(remote)
+  };
+}
+
+function buildStage(path: string, toStaged: boolean): Intent {
+  return {
+    label: toStaged ? `把 ${path} 加入暂存区` : `把 ${path} 移出暂存区`,
+    tool: toStaged ? 'git_add' : 'git_unstage',
+    params: { paths: [path] },
+    command: toStaged ? `git add -- ${path}` : `git reset HEAD -- ${path}`,
+    effect: () => {
+      const f = files.value.find((x) => x.path === path);
+      if (f) f.staged = toStaged;
+    }
+  };
+}
+
+/* ---------------- 工具条 ---------------- */
+
+function quickPull(): void {
+  const c = current.value;
+  if (!c || c.remote) {
+    ElMessage.warning('先点一张本地卡片设为当前分支');
+    return;
+  }
+  const tracking = c.tracking ?? `origin/${c.name}`;
+  if (!branchOf(tracking)) {
+    ElMessage.warning(`${c.name} 没有可用的远程跟踪分支`);
+    return;
+  }
+  ensureNode(c.name);
+  ensureNode(tracking);
+  propose(buildPull(tracking, c.name));
+}
+
+function quickPush(): void {
+  const c = current.value;
+  if (!c || c.remote) {
+    ElMessage.warning('先点一张本地卡片设为当前分支');
+    return;
+  }
+  const tracking = c.tracking ?? `origin/${c.name}`;
+  if (!branchOf(tracking)) {
+    ElMessage.warning(`${c.name} 没有可用的远程跟踪分支`);
+    return;
+  }
+  ensureNode(c.name);
+  ensureNode(tracking);
+  propose(buildPush(c.name, tracking));
+}
+
+/**
+ * 工具条 Fetch：一元操作，不依赖画布。
+ * 抓哪个远程读真实 remote 列表：只有一个就直接用，多个用下拉里选中的那个。
+ */
+function quickFetch(): void {
+  if (!remotes.value.length) {
+    ElMessage.warning('这个仓库没有配置远程');
+    return;
+  }
+  const remote =
+    remotes.value.length === 1
+      ? remotes.value[0]!.name
+      : remotes.value.some((r) => r.name === fetchRemote.value)
+        ? fetchRemote.value
+        : remotes.value[0]!.name;
+  fetchRemote.value = remote;
+  propose(buildFetch(remote));
+}
+
+/* ---------------- HTML5 拖拽（候选入场、文件换区） ---------------- */
+
+function onDragStart(ev: DragEvent, payload: Payload): void {
+  if (!ev.dataTransfer) return;
+  ev.dataTransfer.effectAllowed = 'move';
+  ev.dataTransfer.setData('text/plain', JSON.stringify(payload));
+  dragging.value = payload;
+}
+
+function onDragEnd(): void {
+  dragging.value = null;
+  over.value = '';
+}
+
+function onDragOver(ev: DragEvent, zone: string, ok: boolean): void {
+  if (!dragging.value || !ok) return;
+  ev.preventDefault();
+  if (ev.dataTransfer) ev.dataTransfer.dropEffect = 'move';
+  over.value = zone;
+}
+
+function onDragLeave(ev: DragEvent, zone: string): void {
+  const el = ev.currentTarget as HTMLElement | null;
+  const next = ev.relatedTarget as Node | null;
+  if (el && next && el.contains(next)) return;
+  if (over.value === zone) over.value = '';
+}
+
+function stageAccepts(p: Payload | null): boolean {
+  return p?.kind === 'catalog';
+}
+
+function onDropStage(ev: DragEvent): void {
+  ev.preventDefault();
+  over.value = '';
+  const p = dragging.value;
+  dragging.value = null;
+  if (!p || p.kind !== 'catalog') return;
+  const r = stageEl.value?.getBoundingClientRect();
+  if (!r) return;
+  addNodeAt(p.name, ev.clientX - r.left - NODE_W / 2, ev.clientY - r.top - 18);
+}
+
+function onDropZone(ev: DragEvent, toStaged: boolean): void {
+  ev.preventDefault();
+  over.value = '';
+  const p = dragging.value;
+  dragging.value = null;
+  if (!p || p.kind !== 'file' || p.staged === toStaged) return;
+  propose(buildStage(p.path, toStaged));
+}
+
+/* ---------------- 连线几何 ---------------- */
+
+interface EdgeView {
+  id: string;
+  d: string;
+  label: string;
+  kind: EdgeKind;
+  mx: number;
+  my: number;
+  /** 标签中心点：× 要避开这里 */
+  labelAt: { x: number; y: number };
+}
+
+/** 同一对卡片之间的多条线，依次错开避免完全重叠 */
+function pairOffset(edge: CanvasEdge, index: number): number {
+  const same = edges.value
+    .slice(0, index)
+    .filter((e) => e.from === edge.from && e.to === edge.to && e.kind === edge.kind);
+  return same.length * 16;
+}
+
+const edgeViews = computed<EdgeView[]>(() => {
+  const out: EdgeView[] = [];
+  edges.value.forEach((e, i) => {
+    const a = nodeOf(e.from);
+    const b = nodeOf(e.to);
+    if (!a || !b) return;
+    const o = pairOffset(e, i);
+    const ha = nodeHeight(e.from);
+    const hb = nodeHeight(e.to);
+    // 同一对卡片之间的多条线整体错开，两端一起偏移才不交叉
+    const ay = a.y + ha / 2 + o;
+    const by = b.y + hb / 2 + o;
+    const aCenter = a.x + NODE_W / 2;
+    const bCenter = b.x + NODE_W / 2;
+    const rightward = bCenter >= aCenter;
+    const ax = rightward ? a.x + NODE_W : a.x;
+    const bx = rightward ? b.x : b.x + NODE_W;
+    const dx = bx - ax;
+    const dir = rightward ? 1 : -1;
+    const c = Math.max(36, Math.min(110, Math.abs(dx) / 2)) * dir;
+    // 曲线的两个控制点
+    const p1x = ax + c;
+    const p1y = ay;
+    const p2x = bx - c - dir * 4;
+    const p2y = by;
+    const ex = bx - dir * 4;
+    const ey = by;
+    // 标签要落在曲线上：三次贝塞尔 t=0.5 的真实点，不能拿两端点中点凑
+    const mx = (ax + 3 * p1x + 3 * p2x + ex) / 8;
+    const my = (ay + 3 * p1y + 3 * p2y + ey) / 8;
+    out.push({
+      id: e.id,
+      d: `M ${ax} ${ay} C ${p1x} ${p1y}, ${p2x} ${p2y}, ${ex} ${ey}`,
+      label: e.commit ? `${e.label} ${e.commit.slice(0, 7)}` : e.label,
+      kind: e.kind,
+      mx,
+      my,
+      labelAt: { x: mx, y: my }
+    });
+  });
+  return out;
+});
+
+/** 正在拉的这条线（虚线） */
+const linkView = computed(() => {
+  const l = link.value;
+  if (!l || !l.armed) return null;
+  if (l.pin) {
+    // 待接状态：鼠标不动了，画一小段虚线表示「线在手上」
+    const tip = l.sx + 28;
+    return { d: `M ${l.sx} ${l.sy} L ${tip} ${l.sy}` };
+  }
+  const dx = l.x - l.sx;
+  const c = Math.max(30, Math.min(110, Math.abs(dx) / 2)) * (dx >= 0 ? 1 : -1);
+  return { d: `M ${l.sx} ${l.sy} C ${l.sx + c} ${l.sy}, ${l.x - c} ${l.y}, ${l.x} ${l.y}` };
+});
+
+/* ---------------- 尺寸 ---------------- */
+
+let ro: ResizeObserver | null = null;
+
+function syncStageSize(): void {
+  const el = stageEl.value;
+  if (!el) return;
+  stageW.value = el.clientWidth;
+  stageH.value = el.clientHeight;
+  for (const n of nodes.value) {
+    n.x = clamp(n.x, 0, stageW.value - NODE_W);
+    n.y = clamp(n.y, 0, stageH.value - nodeHeight(n.key));
+  }
+}
+
+function onWindowResize(): void {
+  syncStageSize();
+}
+
+onMounted(() => {
+  void loadFromRepo();
+  ro = new ResizeObserver(() => syncStageSize());
+  window.addEventListener('resize', onWindowResize);
+  const el = stageEl.value;
+  if (el) ro.observe(el);
+});
+
+onBeforeUnmount(() => {
+  ro?.disconnect();
+  ro = null;
+  window.removeEventListener('resize', onWindowResize);
+  window.removeEventListener('pointermove', onNodeDragMove);
+  window.removeEventListener('pointermove', onLinkMove);
+});
+</script>
+
+<template>
+  <div class="board">
+    <header class="bar">
+      <div class="who">
+        <GcIcon name="repo" :size="14" />
+        <span class="mono">{{ repos.current?.path || '未打开仓库' }}</span>
+        <span class="chip">{{ fromRepo ? '真实仓库只读' : '示例数据' }}</span>
+        <span v-if="loading" class="chip dim">读取中…</span>
+      </div>
+      <div class="bar-right">
+        <span class="gate-tag"><GcIcon name="shield" :size="12" />拦截模式</span>
+        <span class="gate-sub">操作先拦截，放行也只改本页</span>
+        <el-button size="small" @click="loadFromRepo">
+          <GcIcon name="refresh" :size="12" /><span class="btn-txt">重新读取</span>
+        </el-button>
+        <el-button size="small" @click="clearBoard">清空画布</el-button>
+      </div>
+    </header>
+
+    <div class="quick">
+      <div class="cur">
+        <GcIcon name="commit" :size="13" />
+        <span class="cur-label">当前分支</span>
+        <span class="cur-name mono">{{ current?.name || '未选择' }}</span>
+        <span v-if="current && !current.remote" class="cur-ahead">领先 {{ current.ahead }}</span>
+      </div>
+      <span class="sep" />
+      <el-select
+        v-if="remotes.length > 1"
+        v-model="fetchRemote"
+        size="small"
+        class="remote-select"
+        title="选择要抓取的远程"
+      >
+        <el-option v-for="r in remotes" :key="r.name" :label="r.name" :value="r.name" />
+      </el-select>
+      <el-button size="small" @click="quickFetch">
+        <GcIcon name="remote" :size="12" /><span class="btn-txt">Fetch</span>
+      </el-button>
+      <span v-if="remotes.length === 1" class="remote-tag mono">{{ remotes[0]!.name }}</span>
+      <el-button size="small" :disabled="!current || current.remote" @click="quickPull">
+        <GcIcon name="pull" :size="12" /><span class="btn-txt">Pull</span>
+      </el-button>
+      <el-button size="small" type="primary" :disabled="!current || current.remote" @click="quickPush">
+        <GcIcon name="push" :size="12" /><span class="btn-txt">Push</span>
+      </el-button>
+      <span class="sep" />
+      <span class="hint-inline">
+        左栏拖分支进场 · 拉右侧圆点到另一张卡 = 合并/推送/拉取 · 拉某次提交到本地卡 = 拣选 · Fetch
+        在左上按钮，对全部远程分支生效
+      </span>
+    </div>
+
+    <div class="main">
+      <aside class="catalog gc-card">
+        <div class="col-head">
+          <b>分支</b>
+          <span class="muted">{{ branches.length }}</span>
+        </div>
+        <el-input v-model="query" size="small" clearable placeholder="过滤分支" class="cat-search" />
+        <div class="cat-list">
+          <div v-for="g in catalogGroups" :key="g.key" class="cat-group">
+            <div class="cat-title">{{ g.title }}</div>
+            <div
+              v-for="b in g.items"
+              :key="b.name"
+              class="cat-row"
+              :class="{ dim: nodeKeys.has(b.name) }"
+              :draggable="!nodeKeys.has(b.name)"
+              :title="nodeKeys.has(b.name) ? '已在画布上' : '拖到右侧画布'"
+              @dragstart="onDragStart($event, { kind: 'catalog', name: b.name, remote: b.remote })"
+              @dragend="onDragEnd"
+            >
+              <GcIcon :name="b.remote ? 'remote' : 'branch'" :size="12" class="lane-ico" />
+              <span class="lane-name mono">{{ b.name }}</span>
+              <span v-if="b.ahead" class="ahead">↑{{ b.ahead }}</span>
+            </div>
+          </div>
+          <div v-if="!catalogGroups.length" class="log-empty">没有匹配的分支</div>
+        </div>
+      </aside>
+
+      <section class="canvas gc-card">
+        <div class="canvas-head">
+          <b>操作画布</b>
+          <span class="muted">怎么用：① 左栏把分支拖进来 ② 按住卡片右缘的圆点，拖到另一张卡上松手</span>
+        </div>
+
+        <div
+          ref="stageEl"
+          class="stage"
+          :class="{
+            armed: stageAccepts(dragging),
+            hot: over === 'stage',
+            linking: Boolean(link?.armed),
+            picking: pendingLink()
+          }"
+          @dragover="onDragOver($event, 'stage', stageAccepts(dragging))"
+          @dragleave="onDragLeave($event, 'stage')"
+          @drop="onDropStage"
+          @pointerdown="onStagePointerDown"
+        >
+          <svg class="edges" aria-hidden="true">
+            <defs>
+              <marker
+                id="drag-arrow"
+                viewBox="0 0 10 10"
+                refX="9"
+                refY="5"
+                markerWidth="7"
+                markerHeight="7"
+                orient="auto-start-reverse"
+              >
+                <path d="M 0 0 L 10 5 L 0 10 z" fill="context-stroke" />
+              </marker>
+            </defs>
+            <path
+              v-for="e in edgeViews"
+              :key="e.id"
+              :d="e.d"
+              class="edge"
+              :class="[e.kind, { hot: hoverEdgeId === e.id }]"
+              marker-end="url(#drag-arrow)"
+            />
+            <!-- 透明加宽的命中路径：线本身太细，直接命中很难点中 -->
+            <path
+              v-for="e in edgeViews"
+              :key="'hit-' + e.id"
+              :d="e.d"
+              class="edge-hit"
+              @pointerenter="onEdgeHover(e.id)"
+              @pointermove="onEdgeHover(e.id)"
+              @pointerleave="onEdgeLeave"
+            />
+            <path v-if="linkView" :d="linkView.d" class="edge-link" marker-end="url(#drag-arrow)" />
+          </svg>
+
+          <!--
+            线中点的标签。悬停这条线时原地换成 ×，点它撤掉这一步。
+            位置固定取曲线 t=0.5 的真实点，不跟随鼠标。
+          -->
+          <template v-for="e in edgeViews" :key="'lab-' + e.id">
+            <button
+              v-if="hoverEdgeId === e.id && !link?.armed"
+              class="edge-label edge-del"
+              :style="{ left: e.mx + 'px', top: e.my + 'px' }"
+              title="撤掉这一步，目标卡片的提交与右侧记录一起回退"
+              @pointerenter="onDeleteHover"
+              @click.stop="onDeleteClick(e.id)"
+            >
+              ×
+            </button>
+            <div v-else class="edge-label" :class="e.kind" :style="{ left: e.mx + 'px', top: e.my + 'px' }">
+              {{ e.label }}
+            </div>
+          </template>
+
+          <article
+            v-for="n in nodes"
+            :key="n.key"
+            class="node"
+            :class="{
+              remote: branchOf(n.key)?.remote,
+              current: selected === n.key,
+              moving: movingKey === n.key,
+              'link-ok': linkOk(n.key),
+              'link-hover': link?.hover === n.key,
+              'link-bad': linkBad(n.key)
+            }"
+            :style="{ left: n.x + 'px', top: n.y + 'px' }"
+            :data-node-key="n.key"
+            @click.stop="onNodeClick(n.key)"
+          >
+            <header class="node-head" @pointerdown="beginNodeDrag($event, n)">
+              <GcIcon :name="branchOf(n.key)?.remote ? 'remote' : 'branch'" :size="12" class="lane-ico" />
+              <span class="lane-name mono">{{ n.key }}</span>
+              <span v-if="branchOf(n.key)?.ahead" class="ahead">↑{{ branchOf(n.key)?.ahead }}</span>
+              <span v-if="selected === n.key" class="cur-tag">当前</span>
+              <span v-if="receivedLabel(n.key)" class="op-flag">{{ receivedLabel(n.key) }}</span>
+              <button class="node-x" title="移出画布" @click.stop="removeNode(n.key)">×</button>
+            </header>
+            <div class="node-commits">
+              <div
+                v-for="c in commitsOf(n.key)"
+                :key="c.sha"
+                class="commit-row"
+                :title="`${c.sha} ${c.subject}（拖到本地卡片 = 拣选；也可以点一下再点目标卡）`"
+                @pointerdown.stop="beginLink($event, n.key, c)"
+                @click.stop
+              >
+                <span class="dot" />
+                <code class="c-sha">{{ c.sha }}</code>
+                <span class="c-sub">{{ c.subject }}</span>
+              </div>
+            </div>
+            <span
+              class="port"
+              :class="{ live: pendingLink() && link?.from === n.key }"
+              :title="
+                branchOf(n.key)?.remote
+                  ? '拖到本地卡片 = 拉取（也可以点一下这里，再点目标卡）'
+                  : '拖到本地卡片 = 合并；拖到远程卡片 = 推送（也可以点一下这里，再点目标卡）'
+              "
+              @pointerdown.stop="beginLink($event, n.key)"
+              @click.stop
+            />
+          </article>
+
+          <div v-if="!nodes.length" class="canvas-empty">
+            <GcIcon name="drag" :size="18" />
+            <b>从左侧把分支拖进来</b>
+            <span>
+              画布只放你这轮要动的分支。卡片之间的线就是操作：合并、推送、拉取，或者把某次提交拣选过去。
+              抓取对全部分支生效，用左上角的 Fetch 按钮。
+            </span>
+          </div>
+
+          <div v-if="pendingLink()" class="stage-hint">
+            已拿起 {{ link?.from }} 的线 · 点一张卡片接上 · 点空白处取消
+          </div>
+        </div>
+      </section>
+
+      <aside class="side">
+        <section class="files gc-card">
+          <div class="col-head"><b>更改与暂存</b><span class="muted">拖动换区</span></div>
+          <div class="zone-label">
+            <span>暂存</span><span class="muted">{{ stagedFiles.length }}</span>
+          </div>
+          <div
+            class="drop-zone"
+            :class="{ hot: over === 'stage', armed: dragging?.kind === 'file' && !dragging.staged }"
+            @dragover="onDragOver($event, 'stage', dragging?.kind === 'file' && !dragging.staged)"
+            @dragleave="onDragLeave($event, 'stage')"
+            @drop="onDropZone($event, true)"
+          >
+            <div
+              v-for="f in stagedFiles"
+              :key="'s-' + f.path"
+              class="file-row"
+              draggable="true"
+              @dragstart="onDragStart($event, { kind: 'file', path: f.path, staged: true })"
+              @dragend="onDragEnd"
+            >
+              <span class="badge add">{{ f.status }}</span>
+              <span class="f-path mono">{{ f.path }}</span>
+            </div>
+            <div v-if="!stagedFiles.length" class="drop-hint">拖文件到这里暂存</div>
+          </div>
+
+          <div class="zone-label">
+            <span>更改</span><span class="muted">{{ changedFiles.length }}</span>
+          </div>
+          <div
+            class="drop-zone grow"
+            :class="{ hot: over === 'unstage', armed: dragging?.kind === 'file' && dragging.staged }"
+            @dragover="onDragOver($event, 'unstage', dragging?.kind === 'file' && dragging.staged)"
+            @dragleave="onDragLeave($event, 'unstage')"
+            @drop="onDropZone($event, false)"
+          >
+            <div
+              v-for="f in changedFiles"
+              :key="'c-' + f.path"
+              class="file-row"
+              draggable="true"
+              @dragstart="onDragStart($event, { kind: 'file', path: f.path, staged: false })"
+              @dragend="onDragEnd"
+            >
+              <span class="badge" :class="{ new: f.status === '?' }">{{ f.status }}</span>
+              <span class="f-path mono">{{ f.path }}</span>
+            </div>
+            <div v-if="!changedFiles.length" class="drop-hint">工作区干净</div>
+          </div>
+        </section>
+
+        <section class="log gc-card">
+          <div class="col-head">
+            <b>拦截记录</b>
+            <span class="muted">{{ logs.length }} 条</span>
+          </div>
+          <div class="covered">
+            <span v-for="c in covered" :key="c.tool" class="cov" :class="{ on: c.touched }">{{ c.label }}</span>
+          </div>
+          <div class="log-list">
+            <div v-for="l in logs" :key="l.id" class="log-row" :class="{ blocked: l.blocked }">
+              <span class="l-time mono">{{ l.time }}</span>
+              <span class="l-body">
+                <span class="l-label">{{ l.label }}</span>
+                <span class="l-cmd mono">{{ l.tool }} · {{ l.command }}</span>
+                <span class="l-detail">{{ l.detail }}</span>
+              </span>
+              <button
+                v-if="l.edgeId"
+                class="log-x"
+                title="撤掉这一步，目标卡片的提交一起回退"
+                @click.stop="removeEdge(l.edgeId)"
+              >
+                ×
+              </button>
+            </div>
+            <div v-if="!logs.length" class="log-empty">
+              <template v-if="nodes.length">
+                画布上还没有放行的操作。拉一条线并确认后，这里会出现可以撤掉的一行。
+              </template>
+              <template v-else>
+                从左侧拖一张分支卡进场，再从它右缘的圆点拉一条线到另一张卡。每次操作都会先在这里记一笔，放行也只改本页。
+              </template>
+            </div>
+          </div>
+        </section>
+      </aside>
+    </div>
+
+    <footer class="note-bar">
+      <GcIcon name="shield" :size="12" />
+      <span class="note-idle">
+        演示沙盘：所有 git 操作都被拦截，确认后只改这一页的模拟状态，不调用后端、不动真实仓库。
+      </span>
+      <span class="spacer" />
+      <span class="note-demo">未连接执行层</span>
+    </footer>
+
+    <ConfirmDialog
+      v-model:visible="confirmVisible"
+      :tool="pending?.tool ?? ''"
+      :preview="preview"
+      :note="confirmNote"
+      @confirm="onConfirm"
+      @cancel="onCancel"
+    />
+  </div>
+</template>
+
+<style scoped>
+.board {
+  display: flex;
+  flex-direction: column;
+  gap: var(--gc-gap);
+  min-height: 0;
+  height: 100%;
+}
+.bar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: var(--gc-gap);
+}
+.who {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.who .mono {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--gc-text-2);
+}
+.bar-right {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.chip {
+  font-size: var(--gc-fs-meta);
+  padding: 1px 6px;
+  border-radius: 4px;
+  color: var(--gc-accent-text);
+  background: var(--gc-accent-weak);
+}
+.chip.dim {
+  color: var(--gc-text-3);
+  background: var(--gc-line-weak);
+}
+.gate-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: var(--gc-fs-meta);
+  color: var(--gc-amber);
+  background: var(--gc-amber-weak);
+  border: 1px solid var(--gc-amber-weak);
+  border-radius: 4px;
+  padding: 2px 8px;
+}
+.gate-sub {
+  font-size: var(--gc-fs-meta);
+  color: var(--gc-text-3);
+}
+.btn-txt {
+  margin-left: 4px;
+}
+.quick {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+  border: 1px solid var(--gc-line);
+  border-radius: 6px;
+  background: var(--gc-card);
+  min-height: 40px;
+  overflow: hidden;
+}
+.cur {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+.cur-label {
+  color: var(--gc-text-3);
+  font-size: var(--gc-fs-meta);
+}
+.cur-name {
+  color: var(--gc-text);
+}
+.cur-ahead {
+  font-size: var(--gc-fs-meta);
+  color: var(--gc-amber);
+}
+.sep {
+  width: 1px;
+  height: 18px;
+  background: var(--gc-line);
+  flex: none;
+}
+.hint-inline {
+  margin-left: auto;
+  font-size: var(--gc-fs-meta);
+  color: var(--gc-text-3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.remote-select {
+  flex: none;
+  width: 96px;
+}
+.remote-tag {
+  flex: none;
+  font-size: var(--gc-fs-micro);
+  color: var(--gc-text-3);
+  padding: 0 2px;
+}
+.main {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: 220px minmax(0, 1fr) 340px;
+  gap: var(--gc-gap);
+  overflow: hidden;
+}
+
+/* 左栏候选 */
+.catalog {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  gap: 6px;
+  padding: 8px;
+  border: 1px solid var(--gc-line);
+  border-radius: 6px;
+  background: var(--gc-card);
+}
+.cat-search {
+  flex: none;
+}
+.cat-list {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.cat-group {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.cat-title {
+  font-size: var(--gc-fs-micro);
+  color: var(--gc-text-3);
+  letter-spacing: 0.04em;
+  padding: 2px 4px;
+}
+.cat-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 5px;
+  border-radius: 4px;
+  cursor: grab;
+  min-height: 22px;
+}
+.cat-row:hover {
+  background: var(--gc-line-weak);
+}
+.cat-row:active {
+  cursor: grabbing;
+}
+.cat-row.dim {
+  opacity: 0.4;
+  cursor: default;
+}
+.lane-ico {
+  color: var(--gc-text-3);
+  flex: none;
+}
+.lane-name {
+  color: var(--gc-text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: 'JetBrains Mono', Consolas, monospace;
+  font-size: var(--gc-fs-meta);
+}
+.ahead {
+  margin-left: auto;
+  font-size: var(--gc-fs-micro);
+  color: var(--gc-amber);
+  flex: none;
+}
+
+/* 画布 */
+.canvas {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  padding: 8px;
+  border: 1px solid var(--gc-line);
+  border-radius: 6px;
+  background: var(--gc-card);
+  overflow: hidden;
+}
+.canvas-head {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--gc-line-weak);
+}
+.canvas-head .muted {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.muted {
+  color: var(--gc-text-3);
+  font-size: var(--gc-fs-meta);
+}
+.stage {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  margin-top: 6px;
+  border: 1px dashed transparent;
+  border-radius: 6px;
+  overflow: hidden;
+  user-select: none;
+  transition:
+    border-color 0.12s,
+    background 0.12s;
+}
+.stage.picking {
+  cursor: pointer;
+}
+.stage.armed {
+  border-color: var(--gc-accent);
+}
+.stage.hot {
+  border-color: var(--gc-accent);
+  background: var(--gc-accent-weak);
+}
+.stage.linking {
+  cursor: crosshair;
+}
+.edges {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  overflow: visible;
+}
+.edge {
+  fill: none;
+  stroke-width: 1.6;
+  opacity: 0.9;
+  transition:
+    stroke-width 0.12s,
+    opacity 0.12s;
+}
+.edge.hot {
+  stroke-width: 2.6;
+  opacity: 1;
+}
+/* 透明加宽命中区：线本身 1.6px 太细，不放大几乎点不到 */
+.edge-hit {
+  fill: none;
+  stroke: transparent;
+  stroke-width: 14;
+  pointer-events: stroke;
+  cursor: pointer;
+}
+.edge.merge {
+  stroke: var(--gc-purple);
+}
+.edge.push {
+  stroke: var(--gc-accent);
+}
+.edge.pull {
+  stroke: var(--gc-green);
+}
+.edge.cherry_pick {
+  stroke: var(--gc-amber);
+}
+.edge-link {
+  fill: none;
+  stroke: var(--gc-accent);
+  stroke-width: 1.6;
+  stroke-dasharray: 5 4;
+}
+.edge-label {
+  position: absolute;
+  /* 水平靠 translateX 居中（宽度随文字变）；垂直用固定行高的负 margin，
+     避免 translateY(-50%) 在 16.5 这类半像素行高上取整后偏位 */
+  transform: translateX(-50%);
+  margin-top: -9px;
+  padding: 0 6px;
+  border-radius: 999px;
+  font-size: var(--gc-fs-micro);
+  line-height: 16px;
+  background: var(--gc-card);
+  border: 1px solid var(--gc-line);
+  color: var(--gc-text-2);
+  pointer-events: none;
+  white-space: nowrap;
+}
+/**
+ * 悬停时标签原地变成的 ×：沿用 .edge-label 的位置与居中方式，
+ * 只把尺寸收紧成一个圆，免得换成按钮后位置跳一下。
+ */
+.edge-del {
+  width: 18px;
+  height: 18px;
+  margin-top: -9px;
+  padding: 0;
+  display: grid;
+  place-items: center;
+  border-radius: 50%;
+  border-color: var(--gc-red);
+  background: var(--gc-card);
+  color: var(--gc-red);
+  font-size: 12px;
+  line-height: 1;
+  cursor: pointer;
+  pointer-events: auto;
+  box-shadow: 0 2px 8px rgb(0 0 0 / 0.35);
+}
+.edge-del:hover {
+  background: var(--gc-red-weak);
+}
+.edge-label.merge {
+  color: var(--gc-purple);
+  border-color: var(--gc-purple-weak);
+  background: var(--gc-purple-weak);
+}
+.edge-label.push {
+  color: var(--gc-accent-text);
+  border-color: var(--gc-accent-weak);
+  background: var(--gc-accent-weak);
+}
+.edge-label.pull {
+  color: var(--gc-green);
+  border-color: var(--gc-green-weak);
+  background: var(--gc-green-weak);
+}
+.edge-label.cherry_pick {
+  color: var(--gc-amber);
+  border-color: var(--gc-amber-weak);
+  background: var(--gc-amber-weak);
+}
+
+/* 卡片 */
+.node {
+  position: absolute;
+  width: 240px;
+  border: 1px solid var(--gc-line);
+  border-radius: 6px;
+  background: var(--gc-overlay);
+  box-shadow: 0 2px 10px rgb(0 0 0 / 0.18);
+  transition:
+    border-color 0.12s,
+    box-shadow 0.12s,
+    opacity 0.12s;
+}
+.node.remote {
+  background: color-mix(in srgb, var(--gc-accent) 6%, var(--gc-overlay));
+}
+.node.current {
+  border-color: var(--gc-accent-weak-strong);
+}
+.node.moving {
+  box-shadow: var(--gc-glow-sm);
+  border-color: var(--gc-accent);
+}
+.node.link-ok {
+  border-color: var(--gc-accent);
+}
+.node.link-hover {
+  border-color: var(--gc-accent);
+  box-shadow: var(--gc-glow-sm);
+  background: var(--gc-accent-weak);
+}
+.node.link-bad {
+  opacity: 0.45;
+}
+.node-head {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 6px;
+  border-bottom: 1px solid var(--gc-line-weak);
+  cursor: grab;
+}
+.node-head:active {
+  cursor: grabbing;
+}
+.cur-tag {
+  font-size: var(--gc-fs-micro);
+  padding: 0 5px;
+  border-radius: 3px;
+  color: var(--gc-accent-text);
+  border: 1px solid var(--gc-accent-weak-strong);
+  background: var(--gc-accent-weak);
+  flex: none;
+}
+.op-flag {
+  font-size: var(--gc-fs-micro);
+  color: var(--gc-text-3);
+  flex: none;
+}
+.node-x {
+  margin-left: auto;
+  border: 0;
+  background: transparent;
+  color: var(--gc-text-3);
+  cursor: pointer;
+  font-size: 13px;
+  line-height: 1;
+  padding: 0 2px;
+  border-radius: 3px;
+  flex: none;
+}
+.node-x:hover {
+  color: var(--gc-red);
+  background: var(--gc-red-weak);
+}
+.node-commits {
+  padding: 0 0 7px;
+}
+.commit-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  height: 22px;
+  padding: 0 6px;
+  font-size: var(--gc-fs-meta);
+  cursor: crosshair;
+}
+.commit-row:hover {
+  background: var(--gc-line-weak);
+}
+.dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--gc-text-3);
+  flex: none;
+}
+.commit-row:first-child .dot {
+  background: var(--gc-accent);
+  box-shadow: var(--gc-glow-sm);
+}
+.c-sha {
+  font-family: 'JetBrains Mono', Consolas, monospace;
+  font-size: var(--gc-fs-micro);
+  color: var(--gc-text-3);
+  flex: none;
+}
+.c-sub {
+  color: var(--gc-text-2);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.port {
+  position: absolute;
+  right: -6px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: var(--gc-card);
+  border: 2px solid var(--gc-accent);
+  cursor: crosshair;
+}
+.port:hover {
+  background: var(--gc-accent);
+}
+.port.live {
+  background: var(--gc-accent);
+  box-shadow: var(--gc-glow-sm);
+}
+.stage-hint {
+  position: absolute;
+  left: 50%;
+  bottom: 8px;
+  transform: translateX(-50%);
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: var(--gc-accent-weak);
+  border: 1px solid var(--gc-accent-weak-strong);
+  color: var(--gc-accent-text);
+  font-size: var(--gc-fs-meta);
+  pointer-events: none;
+  white-space: nowrap;
+}
+.canvas-empty {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 18px;
+  color: var(--gc-text-3);
+  text-align: center;
+  font-size: var(--gc-fs-meta);
+  pointer-events: none;
+}
+.canvas-empty b {
+  color: var(--gc-text-2);
+  font-size: var(--gc-fs-body);
+}
+.canvas-empty span {
+  max-width: 320px;
+  line-height: 1.65;
+}
+
+/* 右栏 */
+.side {
+  display: flex;
+  flex-direction: column;
+  gap: var(--gc-gap);
+  min-height: 0;
+  overflow: hidden;
+}
+.pad {
+  flex: none;
+  padding: 8px;
+  border: 1px dashed var(--gc-line-strong);
+  border-radius: 6px;
+  background: var(--gc-card);
+  transition:
+    border-color 0.12s,
+    background 0.12s;
+}
+.pad.armed {
+  border-color: var(--gc-accent);
+}
+.pad.hot {
+  border-color: var(--gc-accent);
+  background: var(--gc-accent-weak);
+}
+.pad-head {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+.pad-hint {
+  margin: 4px 0 0;
+  font-size: var(--gc-fs-meta);
+  color: var(--gc-text-3);
+  line-height: 1.5;
+}
+.files {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  padding: 8px;
+  border: 1px solid var(--gc-line);
+  border-radius: 6px;
+  background: var(--gc-card);
+}
+.col-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding-bottom: 5px;
+  border-bottom: 1px solid var(--gc-line-weak);
+}
+.zone-label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: var(--gc-fs-meta);
+  color: var(--gc-text-2);
+  margin: 6px 0 3px;
+}
+.drop-zone {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-height: 52px;
+  padding: 3px;
+  border: 1px dashed var(--gc-line);
+  border-radius: 4px;
+  transition:
+    border-color 0.12s,
+    background 0.12s;
+}
+.drop-zone.grow {
+  flex: 1;
+  min-height: 72px;
+  overflow: auto;
+}
+.drop-zone.armed {
+  border-color: var(--gc-accent);
+}
+.drop-zone.hot {
+  border-color: var(--gc-accent);
+  background: var(--gc-accent-weak);
+}
+.drop-hint {
+  font-size: var(--gc-fs-meta);
+  color: var(--gc-text-3);
+  padding: 10px 4px;
+}
+.file-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 5px;
+  border-radius: 4px;
+  background: var(--gc-overlay);
+  cursor: grab;
+  min-height: 22px;
+}
+.file-row:active {
+  cursor: grabbing;
+}
+.f-path {
+  font-size: var(--gc-fs-meta);
+  color: var(--gc-text-2);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.badge {
+  width: 15px;
+  height: 15px;
+  border-radius: 3px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: var(--gc-fs-micro);
+  color: var(--gc-amber);
+  background: var(--gc-amber-weak);
+  flex: none;
+}
+.badge.add {
+  color: var(--gc-green);
+  background: var(--gc-green-weak);
+}
+.badge.new {
+  color: var(--gc-accent-text);
+  background: var(--gc-accent-weak);
+}
+.log {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  padding: 8px;
+  border: 1px solid var(--gc-line);
+  border-radius: 6px;
+  background: var(--gc-card);
+}
+.covered {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin: 6px 0;
+}
+.cov {
+  font-size: var(--gc-fs-micro);
+  padding: 1px 6px;
+  border-radius: 3px;
+  color: var(--gc-text-3);
+  border: 1px solid var(--gc-line);
+}
+.cov.on {
+  color: var(--gc-accent-text);
+  border-color: var(--gc-accent-weak-strong);
+  background: var(--gc-accent-weak);
+}
+.log-list {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.log-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 4px 5px;
+  border-radius: 4px;
+  background: var(--gc-overlay);
+}
+.l-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.log-row.blocked {
+  background: var(--gc-red-weak);
+}
+.l-time {
+  font-size: var(--gc-fs-micro);
+  color: var(--gc-text-3);
+  flex: none;
+}
+.l-label {
+  color: var(--gc-text);
+  font-size: var(--gc-fs-meta);
+}
+.l-cmd {
+  font-size: var(--gc-fs-micro);
+  color: var(--gc-text-3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.l-detail {
+  font-size: var(--gc-fs-micro);
+  color: var(--gc-text-3);
+}
+/* 日志行尾的撤掉按钮：只出现在来自连线的行上 */
+.log-x {
+  margin-left: auto;
+  flex: none;
+  align-self: center;
+  width: 16px;
+  height: 16px;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  border-radius: 3px;
+  background: transparent;
+  color: var(--gc-text-3);
+  font: inherit;
+  font-size: 12px;
+  line-height: 1;
+  cursor: pointer;
+}
+.log-x:hover {
+  color: var(--gc-red);
+  background: var(--gc-red-weak);
+}
+.log-empty {
+  font-size: var(--gc-fs-meta);
+  color: var(--gc-text-3);
+  line-height: 1.6;
+  padding: 6px 2px;
+}
+.note-bar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  border: 1px solid var(--gc-line);
+  border-radius: 6px;
+  background: var(--gc-card);
+  min-height: 32px;
+}
+.note-idle {
+  color: var(--gc-text-3);
+  font-size: var(--gc-fs-meta);
+}
+.spacer {
+  flex: 1;
+}
+.note-demo {
+  font-size: var(--gc-fs-meta);
+  color: var(--gc-amber);
+  flex: none;
+}
+</style>

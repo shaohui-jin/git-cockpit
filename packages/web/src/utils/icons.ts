@@ -24,6 +24,9 @@ const PATHS: Record<string, string> = {
   'git-merge':
     '<circle cx="7" cy="6" r="2"/><circle cx="7" cy="18" r="2"/><circle cx="17" cy="12" r="2"/>' +
     '<path d="M7 8v8"/><path d="M9 8.4A6 6 0 0 0 15 12"/>',
+  drag:
+    '<path d="M12 3.6v16.8M8.6 7 12 3.6 15.4 7M8.6 17 12 20.4 15.4 17"/>' +
+    '<path d="M3.6 12h16.8M7 8.6 3.6 12 7 15.4M17 8.6 20.4 12 17 15.4"/>',
   layers: '<path d="M12 3.2 3.2 8 12 12.8 20.8 8 12 3.2Z"/><path d="m3.2 12.6 8.8 4.8 8.8-4.8"/>',
   scroll:
     '<path d="M6.2 4h10.6a1.8 1.8 0 0 1 1.8 1.8V18a2 2 0 0 0 2 2H8a1.8 1.8 0 0 1-1.8-1.8V4Z"/>' +

@@ -14,6 +14,12 @@ export const router = createRouter({
     { path: '/jobs', name: 'jobs', component: () => import('@/views/JobsView.vue'), meta: { title: '任务' } },
     { path: '/repos', redirect: '/dashboard' },
     { path: '/status', name: 'status', component: () => import('@/views/StatusView.vue'), meta: { title: '状态' } },
+    {
+      path: '/drag',
+      name: 'drag',
+      component: () => import('@/views/DragBoardView.vue'),
+      meta: { title: '拖拽' }
+    },
     { path: '/merge', name: 'merge', component: () => import('@/views/MergeView.vue'), meta: { title: '合并' } },
     { path: '/chat', name: 'chat', component: () => import('@/views/ChatView.vue'), meta: { title: '聊天' } },
     { path: '/matrix', redirect: { path: '/merge', query: { mode: 'matrix' } } },

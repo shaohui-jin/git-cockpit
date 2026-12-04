@@ -32,6 +32,7 @@ const { bump } = useRevision();
 const PAGE_META: Record<string, { title: string; sub: string }> = {
   '/dashboard': { title: '工作台', sub: '本地 Git 仓库的驾驶舱' },
   '/status': { title: '仓库状态', sub: '工作区与历史' },
+  '/drag': { title: '拖拽', sub: '布局演示 · 松手只说明会做什么，不改仓库' },
   '/settings': { title: '设置', sub: '本机保存，不上传' },
   '/merge': { title: '合并', sub: '预演与矩阵 · 只读合并不碰工作区' },
   '/jobs': { title: '任务', sub: '写操作排队执行，进度实时推送' },
@@ -66,6 +67,7 @@ const GRIPS: Grip[] = ['n', 's', 'e', 'w', 'ne', 'nw', 'se', 'sw'];
 const workItems: DockItem[] = [
   { path: '/dashboard', label: '工作台', icon: 'gauge' },
   { path: '/status', label: '状态', icon: 'activity' },
+  { path: '/drag', label: '拖拽', icon: 'drag' },
   { path: '/merge', label: '合并', icon: 'git-merge' }
 ];
 const systemItems: DockItem[] = [
