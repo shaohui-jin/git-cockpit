@@ -8,7 +8,7 @@
  * 不调用任何写接口，真实仓库不受影响。
  * 结构按真实实现预留：意图 = 工具名 + 参数 + 将执行的命令，确认后换成真实 executeTool。
  */
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { ElMessage } from 'element-plus';
 import GcIcon from '@/components/GcIcon.vue';
 import ConfirmDialog from '@/components/ConfirmDialog.vue';
@@ -81,13 +81,17 @@ interface EdgeDraft {
 
 type Payload =
   /** 从左栏候选列表拖出：落点决定卡片位置，不带 Git 语义 */
-  { kind: 'catalog'; name: string; remote: boolean } | { kind: 'file'; path: string; staged: boolean };
+  | { kind: 'catalog'; name: string; remote: boolean }
+  /** 文件换区：paths 支持整批（勾选多行后拖任意一行即为整批） */
+  | { kind: 'file'; paths: string[]; staged: boolean };
 
 /** 分支的静态信息：名字、远程、tracking。提交与 ahead 由重放算出来 */
 interface BranchMeta {
   name: string;
   remote: boolean;
   tracking?: string;
+  /** 仓库真实检出的分支（HEAD）。与画布上点选的那张卡不是一回事 */
+  isCurrent?: boolean;
 }
 
 /** 基准快照：接口读到的提交。只被 fetch 改写，不被连线操作改写 */
@@ -98,8 +102,16 @@ interface BaseState {
 
 const meta = ref<BranchMeta[]>([]);
 const base = ref<Map<string, BaseState>>(new Map());
-/** 已放行的连线操作，按发生顺序；画布与日志都由它推导 */
+/** 已执行的连线操作，按发生顺序；进入重放，卡片上的提交由它算出来 */
 const ops = ref<CanvasEdge[]>([]);
+/** 待执行的连线操作：只排队，不参与重放，也不改卡片上的提交 */
+const queue = ref<CanvasEdge[]>([]);
+/** 正在执行的那条（高亮用） */
+const runningId = ref('');
+/** 冲突卡住的那条（停下等人工解决） */
+const blockedId = ref('');
+/** 已执行但失败、标为未执行的条目 id（批量停下后剩余的） */
+const skippedIds = ref<string[]>([]);
 /** fetch 与「被取消的拦截」：不参与重放，只进日志 */
 interface SideEvent {
   id: number;
@@ -115,6 +127,34 @@ const events = ref<SideEvent[]>([]);
 /** 画布卡片：只存位置 */
 const nodes = ref<CanvasNode[]>([]);
 
+const stageEl = ref<HTMLElement | null>(null);
+/** stage 的尺寸观察器：画布模式挂载后才能量 */
+let ro: ResizeObserver | null = null;
+
+/**
+ * 整页两个模式：
+ * - workspace：左树 + 当前分支的工作区（没有画布）
+ * - canvas：左树 + 操作画布 + 操作流队列（没有工作区）
+ */
+const mode = ref<'workspace' | 'canvas'>('workspace');
+
+function switchMode(next: 'workspace' | 'canvas'): void {
+  if (mode.value === next) return;
+  // 切走画布时收掉「已拿起」的线，避免残留虚线
+  if (next === 'workspace' && pendingLink()) cancelPin();
+  mode.value = next;
+  // 画布模式才挂载 stage；切过来后必须重新量尺寸，
+  // 否则 stageW/H 还是 0，卡片会被 clamp 到同一个角落
+  if (next === 'canvas') {
+    void nextTick(() => {
+      syncStageSize();
+      ro?.disconnect();
+      const el = stageEl.value;
+      if (el) ro?.observe(el);
+    });
+  }
+}
+
 const query = ref('');
 const files = ref<SimFile[]>([]);
 const selected = ref('');
@@ -127,9 +167,8 @@ const loading = ref(false);
 const operation = ref<'none' | 'merge' | 'rebase' | 'cherry-pick'>('none');
 /** 提交信息草稿 */
 const commitMessage = ref('');
-/** 「编辑中」的卡片菜单（分支名），空表示没开 */
-const cardMenuFor = ref('');
-const cardMenuPos = ref({ x: 0, y: 0 });
+/** 工作区模式里勾选的文件路径（用于整批拖到暂存/更改） */
+const pickedFiles = ref<string[]>([]);
 /** 标签：`git_tag_create` 只在本页记一条 */
 const tags = ref<SimTag[]>([]);
 /** 弹出输入用的小对话框（新建分支 / 打标签） */
@@ -140,7 +179,6 @@ const askDialog = ref<{ open: boolean; kind: 'branch' | 'tag'; branch: string; v
   value: ''
 });
 
-const stageEl = ref<HTMLElement | null>(null);
 const stageW = ref(0);
 const stageH = ref(0);
 
@@ -213,11 +251,30 @@ const branches = computed<SimBranch[]>(() => {
   });
 });
 
-/** 连线就是操作列表，不再单独存一份 */
-const edges = computed(() => ops.value);
+/**
+ * 画布上要画的所有线 = 已执行（实线）+ 待执行（虚线）。
+ * 两者都画出来，人才看得出"这条线已经排上队了但还没生效"。
+ */
+const edges = computed<CanvasEdge[]>(() => [...ops.value, ...queue.value]);
+
+/** 待执行的条目（虚线样式用） */
+const queuedIds = computed(() => new Set(queue.value.map((q) => q.id)));
 
 const byName = computed(() => new Map(branches.value.map((b) => [b.name, b])));
-const current = computed(() => branches.value.find((b) => b.name === selected.value) ?? null);
+/**
+ * 仓库真实检出的分支（HEAD）。顶栏的「当前分支」与 Push / Pull 都用它，
+ * 与画布上点选的那张卡（focused）无关。
+ */
+const headName = computed(() => meta.value.find((m) => m.isCurrent)?.name ?? '');
+const headBranch = computed(() => (headName.value ? byName.value.get(headName.value) : undefined) ?? null);
+/** 取分支的静态元信息（左栏要用 isCurrent 标「当前」） */
+function metaOf(name: string): BranchMeta | undefined {
+  return meta.value.find((m) => m.name === name);
+}
+/**
+ * `selected` 只是「画布焦点」（点一下某张卡高亮它），**不代表当前分支**。
+ * 当前分支一律用 headBranch（仓库真实 HEAD）。
+ */
 const stagedFiles = computed(() => files.value.filter((f) => f.staged));
 const changedFiles = computed(() => files.value.filter((f) => !f.staged));
 const nodeKeys = computed(() => new Set(nodes.value.map((n) => n.key)));
@@ -233,6 +290,8 @@ const catalogGroups = computed(() => {
   if (locals.length) groups.push({ key: 'local', title: '本地', items: locals });
   const remoteMap = new Map<string, SimBranch[]>();
   for (const r of branches.value.filter((b) => b.remote && keep(b))) {
+    // `origin` 这类不含 `/` 的是 refs/remotes/origin/HEAD 的 short 名，不是真分支，不列出来
+    if (!r.name.includes('/')) continue;
     const g = r.name.split('/')[0] ?? 'origin';
     remoteMap.set(g, [...(remoteMap.get(g) ?? []), r]);
   }
@@ -309,7 +368,13 @@ function seedSample(): void {
       ]
     }
   ];
-  meta.value = sample.map(({ name, remote, tracking }) => ({ name, remote, tracking }));
+  // 示例数据默认把 main 当作仓库真实检出的分支
+  meta.value = sample.map(({ name, remote, tracking }) => ({
+    name,
+    remote,
+    tracking,
+    isCurrent: name === 'main'
+  }));
   base.value = new Map(sample.map((b) => [b.name, { commits: b.commits, ahead: b.ahead }]));
   files.value = [
     { path: 'packages/web/src/views/DragBoardView.vue', staged: false, status: 'M' },
@@ -362,7 +427,8 @@ async function readSnapshot(id: number): Promise<Snapshot> {
     meta: branchRes.branches.map((b) => ({
       name: b.name,
       remote: b.remote,
-      tracking: b.upstream ?? undefined
+      tracking: b.upstream ?? undefined,
+      isCurrent: b.current
     })),
     base: new Map(branchRes.branches.map((b) => [b.name, { commits: historyOf(b.commit), ahead: b.ahead ?? 0 }])),
     files: [...stagedList, ...changedList],
@@ -543,10 +609,15 @@ function removeNode(key: string): void {
   nodes.value = nodes.value.filter((n) => n.key !== key);
 }
 
-/** 卡片头部的小标记：它作为目标收到的最近一次操作 */
+/** 卡片头部的小标记：它作为目标收到的最近一条**已执行**操作 */
 function receivedLabel(key: string): string {
   const last = [...ops.value].reverse().find((o) => o.to === key);
   return last ? `已${last.label}` : '';
+}
+
+/** 这张卡还有几条排队中的操作（未执行，不影响卡片上的提交） */
+function queuedCountOf(key: string): number {
+  return queue.value.filter((q) => q.to === key || q.from === key).length;
 }
 
 /** 从画布上撤掉一条线：只是把这条操作从序列里去掉，其余全部重放 */
@@ -698,15 +769,18 @@ function onNodeClick(key: string): void {
       return;
     }
     if (canLink(l, key)) {
-      const intent = intentFor(l, key);
+      const draft = queuedFor(l, key);
       cancelPin();
-      if (intent) propose(intent);
+      if (draft) {
+        const m = metaOfQueued(draft);
+        enqueue(draft, m.tool, m.command);
+      }
       return;
     }
     ElMessage.warning(pickHint(key));
     return;
   }
-  if (branchOf(key)?.remote) return;
+  // 点卡片只是设「画布焦点」（视觉），任何卡片都能点，远程也可以
   selected.value = key;
 }
 
@@ -793,8 +867,11 @@ function endLink(ev: PointerEvent): void {
   const nodeHit = (el?.closest('[data-node-key]') as HTMLElement | null)?.dataset.nodeKey ?? '';
   if (nodeHit && canLink(l, nodeHit)) {
     link.value = null;
-    const intent = intentFor(l, nodeHit);
-    if (intent) propose(intent);
+    const draft = queuedFor(l, nodeHit);
+    if (draft) {
+      const m = metaOfQueued(draft);
+      enqueue(draft, m.tool, m.command);
+    }
     return;
   }
 
@@ -817,19 +894,40 @@ function endLink(ev: PointerEvent): void {
   link.value = null;
 }
 
-/** 由一条线推导意图 */
-function intentFor(l: { from: string; commit?: string }, target: string): Intent | null {
+/** 由一条线推导出要入队的操作（不弹确认、不当场生效） */
+function queuedFor(l: { from: string; commit?: string }, target: string): EdgeDraft | null {
   const from = branchOf(l.from);
   const to = branchOf(target);
   if (!from || !to) return null;
   if (l.commit) {
     const c = from.commits.find((x) => x.sha === l.commit);
     if (!c) return null;
-    return buildCherryPick({ sha: c.sha, subject: c.subject, branch: from.name }, to.name);
+    return { from: from.name, to: to.name, kind: 'cherry_pick', label: '拣选', commit: c.sha };
   }
-  if (from.remote) return buildPull(from.name, to.name);
-  if (to.remote) return buildPush(from.name, to.name);
-  return buildMerge(from.name, to.name);
+  if (from.remote) return { from: from.name, to: to.name, kind: 'pull', label: '拉取' };
+  if (to.remote) return { from: from.name, to: to.name, kind: 'push', label: '推送' };
+  return { from: from.name, to: to.name, kind: 'merge', label: '合并' };
+}
+
+/** 队列项要带的工具名与命令文案（与真实工具一致） */
+function metaOfQueued(d: EdgeDraft): { tool: string; command: string } {
+  if (d.kind === 'cherry_pick') {
+    return {
+      tool: 'git_cherry_pick',
+      command: `git switch ${d.to} && git cherry-pick ${d.commit}`
+    };
+  }
+  if (d.kind === 'push') {
+    const remote = d.to.split('/')[0] ?? 'origin';
+    const rb = d.to.split('/').slice(1).join('/');
+    return { tool: 'git_push', command: `git push ${remote} ${d.from}:${rb}` };
+  }
+  if (d.kind === 'pull') {
+    const remote = d.from.split('/')[0] ?? 'origin';
+    const rb = d.from.split('/').slice(1).join('/');
+    return { tool: 'git_pull', command: `git switch ${d.to} && git pull ${remote} ${rb}` };
+  }
+  return { tool: 'git_merge', command: `git switch ${d.to} && git merge ${d.from}` };
 }
 
 /* ---------------- 拦截与操作记录 ---------------- */
@@ -930,16 +1028,17 @@ const confirmNote = computed(() => {
   return `演示拦截：确认后只在网页里模拟「${p.label}」，不会真的执行。`;
 });
 
+/**
+ * 画布 Tab 的覆盖提示：只统计连线能表达的四类关系。
+ * fetch 是工具条的一元操作、add/unstage 是文件换区，都不属于画布语义，不列在这里。
+ */
 const covered = computed(() => {
   const seen = new Set(logs.value.filter((l) => !l.blocked).map((l) => l.tool));
   return [
-    { tool: 'git_fetch', label: 'Fetch' },
-    { tool: 'git_pull', label: 'Pull' },
-    { tool: 'git_push', label: 'Push' },
-    { tool: 'git_merge', label: 'Merge' },
-    { tool: 'git_cherry_pick', label: 'Cherry-pick' },
-    { tool: 'git_add', label: '暂存' },
-    { tool: 'git_unstage', label: '取消暂存' }
+    { tool: 'git_merge', label: '合并' },
+    { tool: 'git_push', label: '推送' },
+    { tool: 'git_pull', label: '拉取' },
+    { tool: 'git_cherry_pick', label: '拣选' }
   ].map((o) => ({ ...o, touched: seen.has(o.tool) }));
 });
 
@@ -1001,8 +1100,11 @@ function onCancel(): void {
 function clearBoard(): void {
   nodes.value = [];
   ops.value = [];
+  queue.value = [];
   events.value = [];
   selected.value = '';
+  blockedId.value = '';
+  skippedIds.value = [];
   if (pendingLink()) cancelPin();
   try {
     sessionStorage.removeItem(storeKey());
@@ -1010,6 +1112,252 @@ function clearBoard(): void {
     /* ignore */
   }
   ElMessage.info('画布已清空，真实仓库未受影响');
+}
+
+/* ---------------- 更改区多选 ---------------- */
+
+function isPicked(path: string): boolean {
+  return pickedFiles.value.includes(path);
+}
+
+function togglePick(path: string): void {
+  pickedFiles.value = isPicked(path) ? pickedFiles.value.filter((p) => p !== path) : [...pickedFiles.value, path];
+}
+
+/** 全选/全不选某一侧（按 staged 区分） */
+function togglePickAll(staged: boolean): void {
+  const list = (staged ? stagedFiles.value : changedFiles.value).map((f) => f.path);
+  const allPicked = list.every((p) => isPicked(p));
+  pickedFiles.value = allPicked
+    ? pickedFiles.value.filter((p) => !list.includes(p))
+    : [...new Set([...pickedFiles.value, ...list])];
+}
+
+function pickCountOf(staged: boolean): number {
+  return (staged ? stagedFiles.value : changedFiles.value).filter((f) => isPicked(f.path)).length;
+}
+
+/* ---------------- 框选：在列表空白处按住左键拉矩形 ---------------- */
+
+interface MarqueeState {
+  staged: boolean;
+  /** 起点与当前点（相对投放区） */
+  x0: number;
+  y0: number;
+  x1: number;
+  y1: number;
+  /** 框选开始前已选中的，框选是「加上」而不是「替换」 */
+  base: string[];
+  active: boolean;
+}
+
+const marquee = ref<MarqueeState | null>(null);
+/** 拉过多少距离才算框选（小于这个值当点击） */
+const MARQUEE_MIN = 4;
+
+type ZoneEl = HTMLElement;
+
+function zonePoint(el: ZoneEl, ev: PointerEvent): { x: number; y: number } {
+  const r = el.getBoundingClientRect();
+  return { x: ev.clientX - r.left, y: ev.clientY - r.top };
+}
+
+/** 在投放区按下：只有落在空白处才起框选，落在文件行上让拖拽接管 */
+function onZonePointerDown(ev: PointerEvent, staged: boolean, zoneEl: unknown): void {
+  if (ev.button !== 0) return;
+  const el = zoneEl as ZoneEl | null;
+  if (!el) return;
+  const target = ev.target as Element | null;
+  // 行、复选框、按钮上的按下都交给它们自己
+  if (target?.closest('.file-row') || target?.closest('button') || target?.closest('input')) return;
+
+  const p = zonePoint(el, ev);
+  marquee.value = {
+    staged,
+    x0: p.x,
+    y0: p.y,
+    x1: p.x,
+    y1: p.y,
+    base: [...pickedFiles.value],
+    active: false
+  };
+  window.addEventListener('pointermove', onZonePointerMove);
+  window.addEventListener('pointerup', onZonePointerUp, { once: true });
+}
+
+function onZonePointerMove(ev: PointerEvent): void {
+  const m = marquee.value;
+  if (!m) return;
+  const el = zoneContainers.get(m.staged ? 'stage' : 'change');
+  if (!el) return;
+  const p = zonePoint(el, ev);
+  m.x1 = p.x;
+  m.y1 = p.y;
+  if (!m.active && Math.hypot(m.x1 - m.x0, m.y1 - m.y0) >= MARQUEE_MIN) m.active = true;
+  if (!m.active) return;
+  applyMarquee(m, el);
+}
+
+/** 把落在矩形里的行加入选中集（保留框选前的选择） */
+function applyMarquee(m: MarqueeState, el: ZoneEl): void {
+  const left = Math.min(m.x0, m.x1);
+  const right = Math.max(m.x0, m.x1);
+  const top = Math.min(m.y0, m.y1);
+  const bottom = Math.max(m.y0, m.y1);
+  const rows = el.querySelectorAll<HTMLElement>('[data-file-path]');
+  const hit: string[] = [];
+  rows.forEach((row) => {
+    const rr = row.getBoundingClientRect();
+    const er = el.getBoundingClientRect();
+    const rx = rr.left - er.left;
+    const ry = rr.top - er.top;
+    // 行与矩形有交集即算命中
+    const overlap = rx < right && rx + rr.width > left && ry < bottom && ry + rr.height > top;
+    if (!overlap) return;
+    const path = row.dataset.filePath;
+    if (path && !row.dataset.fileDisabled) hit.push(path);
+  });
+  pickedFiles.value = [...new Set([...m.base, ...hit])];
+}
+
+function onZonePointerUp(): void {
+  const m = marquee.value;
+  marquee.value = null;
+  window.removeEventListener('pointermove', onZonePointerMove);
+  if (m?.active) ElMessage.success(`框选完成，已选中 ${pickedFiles.value.length} 个`);
+}
+
+/** 投放区元素引用：框选需要按容器坐标换算 */
+const zoneContainers = new Map<'stage' | 'change', HTMLElement>();
+function setZoneRef(kind: 'stage' | 'change', el: unknown): void {
+  const node = el as HTMLElement | null;
+  if (node) zoneContainers.set(kind, node);
+  else zoneContainers.delete(kind);
+}
+
+/** 框选框的样式（相对投放区） */
+function marqueeStyle(): Record<string, string> {
+  const m = marquee.value;
+  if (!m?.active) return {};
+  const left = Math.min(m.x0, m.x1);
+  const top = Math.min(m.y0, m.y1);
+  return {
+    left: `${left}px`,
+    top: `${top}px`,
+    width: `${Math.abs(m.x1 - m.x0)}px`,
+    height: `${Math.abs(m.y1 - m.y0)}px`
+  };
+}
+
+function isMarqueeing(staged: boolean): boolean {
+  return Boolean(marquee.value?.active && marquee.value.staged === staged);
+}
+
+/** 拖一个文件时，若它已被勾选，则整批拖 */
+function filesToDrag(path: string, staged: boolean): { paths: string[]; staged: boolean } {
+  if (!isPicked(path)) return { paths: [path], staged };
+  const group = (staged ? stagedFiles.value : changedFiles.value).filter((f) => isPicked(f.path));
+  return { paths: group.length ? group.map((f) => f.path) : [path], staged };
+}
+
+/* ---------------- 待执行队列 ---------------- */
+
+/** 画布连线只入队：不弹确认、不当场生效 */
+function enqueue(draft: EdgeDraft, tool: string, command: string): void {
+  queue.value.push({
+    id: `q${++edgeSeq}`,
+    tool,
+    command,
+    ...draft
+  });
+  blockedId.value = '';
+  skippedIds.value = [];
+  // 队列在画布模式才看得到，入队后自动切过去
+  mode.value = 'canvas';
+  ElMessage.success(`已加入操作流（第 ${queue.value.length} 条），点「执行全部」才会生效`);
+}
+
+function removeQueued(id: string): void {
+  queue.value = queue.value.filter((q) => q.id !== id);
+  if (blockedId.value === id) blockedId.value = '';
+  skippedIds.value = skippedIds.value.filter((s) => s !== id);
+}
+
+function clearQueue(): void {
+  queue.value = [];
+  blockedId.value = '';
+  skippedIds.value = [];
+}
+
+/** 队列里上移/下移一条 */
+function moveQueued(id: string, delta: -1 | 1): void {
+  const i = queue.value.findIndex((q) => q.id === id);
+  const j = i + delta;
+  if (i < 0 || j < 0 || j >= queue.value.length) return;
+  const next = [...queue.value];
+  const [item] = next.splice(i, 1);
+  next.splice(j, 0, item!);
+  queue.value = next;
+}
+
+/** 一条执行完：移出队列、进入 ops（进入重放） */
+function finishQueued(op: CanvasEdge): void {
+  queue.value = queue.value.filter((q) => q.id !== op.id);
+  skippedIds.value = skippedIds.value.filter((s) => s !== op.id);
+  ops.value.push({ ...op, id: `e${++edgeSeq}`, time: now() });
+}
+
+/**
+ * 逐条执行队列。
+ *
+ * 冲突处理（按需求）：遇冲突立即停，前面已成功的保留，
+ * 剩余标「未执行」不清空，等人工在工作区解决后点「继续执行」。
+ * 不自动跳过、不自动中止。
+ */
+async function runQueue(): Promise<void> {
+  if (runningId.value) return;
+  if (!queue.value.length) {
+    ElMessage.warning('操作流是空的');
+    return;
+  }
+  const snapshot = [...queue.value];
+  for (const op of snapshot) {
+    // 已经不在队列里（被手动移出）就跳过
+    if (!queue.value.some((q) => q.id === op.id)) continue;
+    runningId.value = op.id;
+    await nextTick();
+    const result = await executeOne(op);
+    runningId.value = '';
+    if (result === 'conflict') {
+      blockedId.value = op.id;
+      // 后面没跑的都记成「未执行」
+      const idx = queue.value.findIndex((q) => q.id === op.id);
+      skippedIds.value = queue.value.slice(idx + 1).map((q) => q.id);
+      ElMessage.warning('这一步有冲突，已停下。解决后点「继续执行」');
+      return;
+    }
+    finishQueued(op);
+  }
+  blockedId.value = '';
+  skippedIds.value = [];
+  ElMessage.success('操作流已全部执行');
+}
+
+/**
+ * 执行一条。冲突用「同一对分支重复合并」这类确定性条件模拟，便于反复验。
+ * 注意：这里**只判定**，真正生效由 finishQueued 把它压进 ops，
+ * 卡片数据由 base + ops 重放算出，不要在这里写 base（会重复应用）。
+ * 接真实现时这里换成 runTool 并读它的冲突返回。
+ */
+async function executeOne(op: CanvasEdge): Promise<'ok' | 'conflict'> {
+  if (isConflict(op)) return 'conflict';
+  return 'ok';
+}
+
+/** 演示用冲突判定：同一对分支重复合并第二次即视为冲突 */
+function isConflict(op: CanvasEdge): boolean {
+  if (op.kind !== 'merge' && op.kind !== 'pull') return false;
+  return ops.value.some((o) => o.kind === op.kind && o.from === op.from && o.to === op.to);
 }
 
 /* ---------------- 意图构造（工具名与真实实现一致） ---------------- */
@@ -1076,15 +1424,25 @@ function buildFetch(remote: string): Intent {
   };
 }
 
-function buildStage(path: string, toStaged: boolean): Intent {
+/** 暂存 / 取消暂存：paths 可能是一批（勾选多行后整批拖） */
+function buildStage(paths: string[], toStaged: boolean): Intent {
+  const many = paths.length > 1;
+  const first = paths[0] ?? '';
   return {
-    label: toStaged ? `把 ${path} 加入暂存区` : `把 ${path} 移出暂存区`,
+    label: many
+      ? `把 ${paths.length} 个文件${toStaged ? '加入暂存区' : '移出暂存区'}`
+      : toStaged
+        ? `把 ${first} 加入暂存区`
+        : `把 ${first} 移出暂存区`,
     tool: toStaged ? 'git_add' : 'git_unstage',
-    params: { paths: [path] },
-    command: toStaged ? `git add -- ${path}` : `git reset HEAD -- ${path}`,
+    params: { paths },
+    command: toStaged ? `git add -- ${paths.join(' ')}` : `git reset HEAD -- ${paths.join(' ')}`,
     effect: () => {
-      const f = files.value.find((x) => x.path === path);
-      if (f) f.staged = toStaged;
+      for (const p of paths) {
+        const f = files.value.find((x) => x.path === p);
+        if (f) f.staged = toStaged;
+      }
+      pickedFiles.value = pickedFiles.value.filter((p) => !paths.includes(p));
     }
   };
 }
@@ -1101,7 +1459,8 @@ function buildCommit(message: string): Intent {
       // 演示：把暂存区的文件收成一条提交，清空暂存
       const staged = files.value.filter((f) => f.staged);
       if (!staged.length) return;
-      const target = branchOf(selected.value) ?? branches.value.find((b) => !b.remote);
+      // 提交永远提到仓库真实检出的分支，与画布上点选了哪张卡无关
+      const target = headBranch.value;
       if (!target) return;
       const st = base.value.get(target.name);
       if (!st) return;
@@ -1149,25 +1508,7 @@ function doStash(): void {
   propose(buildStash('', true));
 }
 
-/* ---------------- 卡片 ⋯ 菜单：检出 / 新建 / 删除 / 打标签 ---------------- */
-
-function openCardMenu(ev: MouseEvent, key: string): void {
-  ev.stopPropagation();
-  const w = 168;
-  // 远程卡只给「新建分支 / 打标签」两项；本地卡恒 5 项（检出对当前分支也显示，只是置灰）
-  const items = branchOf(key)?.remote ? 2 : 5;
-  const h = items * 30 + 8;
-  let x = ev.clientX;
-  let y = ev.clientY;
-  if (x + w > window.innerWidth) x = Math.max(4, window.innerWidth - w - 4);
-  if (y + h > window.innerHeight) y = Math.max(4, window.innerHeight - h - 4);
-  cardMenuFor.value = key;
-  cardMenuPos.value = { x, y };
-}
-
-function closeCardMenu(): void {
-  cardMenuFor.value = '';
-}
+/* ---------------- 分支级操作的意图（只给左栏右键用） ---------------- */
 
 function buildCheckout(name: string): Intent {
   return {
@@ -1176,6 +1517,8 @@ function buildCheckout(name: string): Intent {
     params: { branch: name },
     command: `git switch ${name}`,
     effect: () => {
+      // 检出改的是仓库真实 HEAD，顶部「当前分支」跟着变
+      meta.value = meta.value.map((m) => ({ ...m, isCurrent: m.name === name }));
       selected.value = name;
     }
   };
@@ -1188,9 +1531,12 @@ function buildBranchCreate(name: string, startPoint?: string): Intent {
     params: { name, startPoint },
     command: `git switch -c ${name}${startPoint ? ` ${startPoint}` : ''}`,
     effect: () => {
-      // 演示：复制起点分支的提交，新卡进场
+      // 演示：复制起点分支的提交，新卡进场；新建分支同时检出，所以它成为当前分支
       const src = branchOf(startPoint ?? selected.value);
-      meta.value = [...meta.value, { name, remote: false, tracking: undefined }];
+      meta.value = [
+        ...meta.value.map((m) => ({ ...m, isCurrent: false })),
+        { name, remote: false, tracking: undefined, isCurrent: true }
+      ];
       base.value.set(name, {
         commits: src ? src.commits.map((c) => ({ ...c })) : [],
         ahead: 0
@@ -1208,7 +1554,13 @@ function buildBranchDelete(name: string, force: boolean): Intent {
     params: { name },
     command: `git branch ${force ? '-D' : '-d'} ${name}`,
     effect: () => {
+      // 演示：删掉的若是当前分支，HEAD 落到剩下的第一条本地分支
+      const wasCurrent = meta.value.find((m) => m.name === name)?.isCurrent ?? false;
       meta.value = meta.value.filter((m) => m.name !== name);
+      if (wasCurrent) {
+        const fallback = meta.value.find((m) => !m.remote)?.name;
+        meta.value = meta.value.map((m) => ({ ...m, isCurrent: m.name === fallback }));
+      }
       base.value.delete(name);
       removeNode(name);
     }
@@ -1225,33 +1577,6 @@ function buildTagCreate(name: string, branch: string): Intent {
       tags.value = [...tags.value, { name, branch }];
     }
   };
-}
-
-function onCardMenu(cmd: string): void {
-  const key = cardMenuFor.value;
-  closeCardMenu();
-  const b = branchOf(key);
-  if (!b) return;
-
-  if (cmd === 'checkout') {
-    propose(buildCheckout(b.name));
-    return;
-  }
-  if (cmd === 'branch') {
-    askDialog.value = { open: true, kind: 'branch', branch: b.name, value: '' };
-    return;
-  }
-  if (cmd === 'tag') {
-    askDialog.value = { open: true, kind: 'tag', branch: b.name, value: '' };
-    return;
-  }
-  if (cmd === 'delete') {
-    propose(buildBranchDelete(b.name, false));
-    return;
-  }
-  if (cmd === 'delete-force') {
-    propose(buildBranchDelete(b.name, true));
-  }
 }
 
 function confirmAsk(): void {
@@ -1318,39 +1643,110 @@ function doContinue(): void {
   });
 }
 
-/* ---------------- 工具条 ---------------- */
+/** 左栏分支的右键菜单 */
+const catMenuFor = ref('');
+const catMenuPos = ref({ x: 0, y: 0 });
 
-function quickPull(): void {
-  const c = current.value;
-  if (!c || c.remote) {
-    ElMessage.warning('先点一张本地卡片设为当前分支');
-    return;
-  }
-  const tracking = c.tracking ?? `origin/${c.name}`;
-  if (!branchOf(tracking)) {
-    ElMessage.warning(`${c.name} 没有可用的远程跟踪分支`);
-    return;
-  }
-  ensureNode(c.name);
-  ensureNode(tracking);
-  propose(buildPull(tracking, c.name));
+function openCatMenu(ev: MouseEvent, name: string): void {
+  ev.preventDefault();
+  ev.stopPropagation();
+  const b = branchOf(name);
+  if (!b) return;
+  const items = b.remote ? 4 : b.tracking ? 7 : 6;
+  const w = 168;
+  const h = items * 30 + 8;
+  let x = ev.clientX;
+  let y = ev.clientY;
+  if (x + w > window.innerWidth) x = Math.max(4, window.innerWidth - w - 4);
+  if (y + h > window.innerHeight) y = Math.max(4, window.innerHeight - h - 4);
+  catMenuFor.value = name;
+  catMenuPos.value = { x, y };
 }
 
-function quickPush(): void {
-  const c = current.value;
-  if (!c || c.remote) {
-    ElMessage.warning('先点一张本地卡片设为当前分支');
-    return;
-  }
-  const tracking = c.tracking ?? `origin/${c.name}`;
-  if (!branchOf(tracking)) {
-    ElMessage.warning(`${c.name} 没有可用的远程跟踪分支`);
-    return;
-  }
-  ensureNode(c.name);
-  ensureNode(tracking);
-  propose(buildPush(c.name, tracking));
+function closeCatMenu(): void {
+  catMenuFor.value = '';
 }
+
+/** 左栏点一下：把它设为画布焦点；已在画布上则高亮那张卡 */
+function onCatClick(name: string): void {
+  selected.value = name;
+  if (nodeKeys.value.has(name)) ensureNode(name);
+}
+
+function onCatMenu(cmd: string): void {
+  const name = catMenuFor.value;
+  closeCatMenu();
+  const b = branchOf(name);
+  if (!b) return;
+
+  if (cmd === 'checkout') {
+    propose(buildCheckout(b.name));
+    return;
+  }
+  if (cmd === 'checkout-as') {
+    propose(buildCheckout(b.name));
+    return;
+  }
+  if (cmd === 'merge') {
+    const head = headBranch.value;
+    if (!head) {
+      ElMessage.warning('仓库没有检出的本地分支');
+      return;
+    }
+    ensureNode(b.name);
+    ensureNode(head.name);
+    propose(buildMerge(b.name, head.name));
+    return;
+  }
+  if (cmd === 'push') {
+    const tracking = b.tracking ?? `origin/${b.name}`;
+    if (!branchOf(tracking)) {
+      ElMessage.warning(`${b.name} 没有远程跟踪分支`);
+      return;
+    }
+    ensureNode(b.name);
+    ensureNode(tracking);
+    propose(buildPush(b.name, tracking));
+    return;
+  }
+  if (cmd === 'pull') {
+    const tracking = b.tracking ?? `origin/${b.name}`;
+    if (!branchOf(tracking)) {
+      ElMessage.warning(`${b.name} 没有远程跟踪分支`);
+      return;
+    }
+    ensureNode(b.name);
+    ensureNode(tracking);
+    propose(buildPull(tracking, b.name));
+    return;
+  }
+  if (cmd === 'fetch') {
+    const remote = b.remote ? b.name.split('/')[0] : (b.tracking?.split('/')[0] ?? 'origin');
+    if (remote) propose(buildFetch(remote));
+    return;
+  }
+  if (cmd === 'tag') {
+    askDialog.value = { open: true, kind: 'tag', branch: b.name, value: '' };
+    return;
+  }
+  if (cmd === 'delete') {
+    propose(buildBranchDelete(b.name, false));
+    return;
+  }
+  if (cmd === 'delete-force') {
+    propose(buildBranchDelete(b.name, true));
+  }
+}
+
+/** 点别处收掉左栏菜单 */
+function onWindowClickForCatMenu(ev: MouseEvent): void {
+  if (!catMenuFor.value) return;
+  const el = ev.target;
+  if (el instanceof Element && el.closest('.card-menu')) return;
+  closeCatMenu();
+}
+
+/* ---------------- 工具条（只剩全仓的 Fetch） ---------------- */
 
 /**
  * 工具条 Fetch：一元操作，不依赖画布。
@@ -1420,7 +1816,7 @@ function onDropZone(ev: DragEvent, toStaged: boolean): void {
   const p = dragging.value;
   dragging.value = null;
   if (!p || p.kind !== 'file' || p.staged === toStaged) return;
-  propose(buildStage(p.path, toStaged));
+  propose(buildStage(p.paths, toStaged));
 }
 
 /* ---------------- 连线几何 ---------------- */
@@ -1503,8 +1899,6 @@ const linkView = computed(() => {
 
 /* ---------------- 尺寸 ---------------- */
 
-let ro: ResizeObserver | null = null;
-
 function syncStageSize(): void {
   const el = stageEl.value;
   if (!el) return;
@@ -1521,19 +1915,11 @@ function onWindowResize(): void {
 }
 
 /** 点画布空白 / 别处时收掉卡片菜单 */
-function onWindowClickForMenu(ev: MouseEvent): void {
-  if (!cardMenuFor.value) return;
-  const el = ev.target;
-  if (el instanceof Element && el.closest('.card-menu')) return;
-  if (el instanceof Element && el.closest('.node-more')) return;
-  closeCardMenu();
-}
-
 onMounted(() => {
   void loadFromRepo();
   ro = new ResizeObserver(() => syncStageSize());
   window.addEventListener('resize', onWindowResize);
-  window.addEventListener('click', onWindowClickForMenu, true);
+  window.addEventListener('click', onWindowClickForCatMenu, true);
   const el = stageEl.value;
   if (el) ro.observe(el);
 });
@@ -1542,7 +1928,7 @@ onBeforeUnmount(() => {
   ro?.disconnect();
   ro = null;
   window.removeEventListener('resize', onWindowResize);
-  window.removeEventListener('click', onWindowClickForMenu, true);
+  window.removeEventListener('click', onWindowClickForCatMenu, true);
   window.removeEventListener('pointermove', onNodeDragMove);
   window.removeEventListener('pointermove', onLinkMove);
 });
@@ -1568,11 +1954,34 @@ onBeforeUnmount(() => {
     </header>
 
     <div class="quick">
-      <div class="cur">
+      <div class="cur" title="仓库真实检出的分支（HEAD）。分支级操作在左栏右键里">
         <GcIcon name="commit" :size="13" />
         <span class="cur-label">当前分支</span>
-        <span class="cur-name mono">{{ current?.name || '未选择' }}</span>
-        <span v-if="current && !current.remote" class="cur-ahead">领先 {{ current.ahead }}</span>
+        <span class="cur-name mono">{{ headBranch?.name || '未打开仓库' }}</span>
+        <span v-if="headBranch" class="cur-ahead">↑{{ headBranch.ahead }}</span>
+        <span v-if="headBranch && !headBranch.tracking" class="cur-untracked">无上游</span>
+      </div>
+      <span class="sep" />
+      <div class="mode-switch">
+        <button
+          class="mode-btn"
+          :class="{ on: mode === 'workspace' }"
+          title="当前分支的工作区：更改 / 暂存 / 提交"
+          @click="switchMode('workspace')"
+        >
+          <GcIcon name="layers" :size="12" />
+          工作区
+        </button>
+        <button
+          class="mode-btn"
+          :class="{ on: mode === 'canvas' }"
+          title="跨分支的连线与待执行队列"
+          @click="switchMode('canvas')"
+        >
+          <GcIcon name="git-merge" :size="12" />
+          画布
+          <span v-if="queue.length" class="mode-count">{{ queue.length }}</span>
+        </button>
       </div>
       <span class="sep" />
       <el-select
@@ -1588,17 +1997,8 @@ onBeforeUnmount(() => {
         <GcIcon name="remote" :size="12" /><span class="btn-txt">Fetch</span>
       </el-button>
       <span v-if="remotes.length === 1" class="remote-tag mono">{{ remotes[0]!.name }}</span>
-      <el-button size="small" :disabled="!current || current.remote" @click="quickPull">
-        <GcIcon name="pull" :size="12" /><span class="btn-txt">Pull</span>
-      </el-button>
-      <el-button size="small" type="primary" :disabled="!current || current.remote" @click="quickPush">
-        <GcIcon name="push" :size="12" /><span class="btn-txt">Push</span>
-      </el-button>
       <span class="sep" />
-      <span class="hint-inline">
-        左栏拖分支进场 · 拉右侧圆点到另一张卡 = 合并/推送/拉取 · 拉某次提交到本地卡 = 拣选 · Fetch
-        在左上按钮，对全部远程分支生效
-      </span>
+      <span class="hint-inline">分支级操作在左栏右键里；这里只有全仓的 Fetch</span>
     </div>
 
     <!-- 冲突收尾横幅：工作区卡在 merge / rebase / cherry-pick 时才出现 -->
@@ -1625,14 +2025,21 @@ onBeforeUnmount(() => {
               v-for="b in g.items"
               :key="b.name"
               class="cat-row"
-              :class="{ dim: nodeKeys.has(b.name) }"
+              :class="{
+                dim: nodeKeys.has(b.name),
+                focused: selected === b.name,
+                head: metaOf(b.name)?.isCurrent
+              }"
               :draggable="!nodeKeys.has(b.name)"
-              :title="nodeKeys.has(b.name) ? '已在画布上' : '拖到右侧画布'"
+              :title="nodeKeys.has(b.name) ? '已在画布上；点一下高亮它' : '拖到右侧画布；右键有菜单'"
               @dragstart="onDragStart($event, { kind: 'catalog', name: b.name, remote: b.remote })"
               @dragend="onDragEnd"
+              @click.stop="onCatClick(b.name)"
+              @contextmenu="openCatMenu($event, b.name)"
             >
               <GcIcon :name="b.remote ? 'remote' : 'branch'" :size="12" class="lane-ico" />
               <span class="lane-name mono">{{ b.name }}</span>
+              <span v-if="metaOf(b.name)?.isCurrent" class="head-chip">当前</span>
               <span v-if="b.ahead" class="ahead">↑{{ b.ahead }}</span>
             </div>
           </div>
@@ -1640,265 +2047,360 @@ onBeforeUnmount(() => {
         </div>
       </aside>
 
-      <section class="canvas gc-card">
-        <div class="canvas-head">
-          <b>操作画布</b>
-          <span class="muted">怎么用：① 左栏把分支拖进来 ② 按住卡片右缘的圆点，拖到另一张卡上松手</span>
-        </div>
-
-        <div
-          ref="stageEl"
-          class="stage"
-          :class="{
-            armed: stageAccepts(dragging),
-            hot: over === 'stage',
-            linking: Boolean(link?.armed),
-            picking: pendingLink()
-          }"
-          @dragover="onDragOver($event, 'stage', stageAccepts(dragging))"
-          @dragleave="onDragLeave($event, 'stage')"
-          @drop="onDropStage"
-          @pointerdown="onStagePointerDown"
-        >
-          <svg class="edges" aria-hidden="true">
-            <defs>
-              <marker
-                id="drag-arrow"
-                viewBox="0 0 10 10"
-                refX="9"
-                refY="5"
-                markerWidth="7"
-                markerHeight="7"
-                orient="auto-start-reverse"
-              >
-                <path d="M 0 0 L 10 5 L 0 10 z" fill="context-stroke" />
-              </marker>
-            </defs>
-            <path
-              v-for="e in edgeViews"
-              :key="e.id"
-              :d="e.d"
-              class="edge"
-              :class="[e.kind, { hot: hoverEdgeId === e.id }]"
-              marker-end="url(#drag-arrow)"
-            />
-            <!-- 透明加宽的命中路径：线本身太细，直接命中很难点中 -->
-            <path
-              v-for="e in edgeViews"
-              :key="'hit-' + e.id"
-              :d="e.d"
-              class="edge-hit"
-              @pointerenter="onEdgeHover(e.id)"
-              @pointermove="onEdgeHover(e.id)"
-              @pointerleave="onEdgeLeave"
-            />
-            <path v-if="linkView" :d="linkView.d" class="edge-link" marker-end="url(#drag-arrow)" />
-          </svg>
-
-          <!--
-            线中点的标签。悬停这条线时原地换成 ×，点它撤掉这一步。
-            位置固定取曲线 t=0.5 的真实点，不跟随鼠标。
-          -->
-          <template v-for="e in edgeViews" :key="'lab-' + e.id">
-            <button
-              v-if="hoverEdgeId === e.id && !link?.armed"
-              class="edge-label edge-del"
-              :style="{ left: e.mx + 'px', top: e.my + 'px' }"
-              title="撤掉这一步，目标卡片的提交与右侧记录一起回退"
-              @pointerenter="onDeleteHover"
-              @click.stop="onDeleteClick(e.id)"
-            >
-              ×
-            </button>
-            <div v-else class="edge-label" :class="e.kind" :style="{ left: e.mx + 'px', top: e.my + 'px' }">
-              {{ e.label }}
-            </div>
-          </template>
-
-          <article
-            v-for="n in nodes"
-            :key="n.key"
-            class="node"
-            :class="{
-              remote: branchOf(n.key)?.remote,
-              current: selected === n.key,
-              moving: movingKey === n.key,
-              'link-ok': linkOk(n.key),
-              'link-hover': link?.hover === n.key,
-              'link-bad': linkBad(n.key)
-            }"
-            :style="{ left: n.x + 'px', top: n.y + 'px' }"
-            :data-node-key="n.key"
-            @click.stop="onNodeClick(n.key)"
-          >
-            <header class="node-head" @pointerdown="beginNodeDrag($event, n)">
-              <GcIcon :name="branchOf(n.key)?.remote ? 'remote' : 'branch'" :size="12" class="lane-ico" />
-              <span class="lane-name mono">{{ n.key }}</span>
-              <span v-if="branchOf(n.key)?.ahead" class="ahead">↑{{ branchOf(n.key)?.ahead }}</span>
-              <span v-if="selected === n.key" class="cur-tag">当前</span>
-              <span v-if="receivedLabel(n.key)" class="op-flag">{{ receivedLabel(n.key) }}</span>
-              <button
-                class="node-more"
-                title="检出 / 新建分支 / 删除 / 打标签"
-                @pointerdown.stop
-                @click.stop="openCardMenu($event, n.key)"
-              >
-                ⋯
+      <!-- 工作区模式：没有画布，只有当前分支的更改 / 暂存 / 提交 -->
+      <template v-if="mode === 'workspace'">
+        <section class="files gc-card ws-files">
+          <div class="col-head">
+            <b>更改与暂存</b>
+            <span class="muted">当前分支 {{ headBranch?.name || '—' }}</span>
+          </div>
+          <div class="zone-label">
+            <span>暂存</span>
+            <span class="zone-ctl">
+              <button class="pick-all" :disabled="!stagedFiles.length" @click="togglePickAll(true)">
+                {{ pickCountOf(true) && pickCountOf(true) === stagedFiles.length ? '取消全选' : '全选' }}
               </button>
-              <button class="node-x" title="移出画布" @click.stop="removeNode(n.key)">×</button>
-            </header>
-            <div v-if="tagsOf(n.key).length" class="node-tags">
-              <span v-for="t in tagsOf(n.key)" :key="t" class="tag-chip">tag {{ t }}</span>
-            </div>
-            <div class="node-commits">
-              <div
-                v-for="c in commitsOf(n.key)"
-                :key="c.sha"
-                class="commit-row"
-                :title="`${c.sha} ${c.subject}（拖到本地卡片 = 拣选；也可以点一下再点目标卡）`"
-                @pointerdown.stop="beginLink($event, n.key, c)"
-                @click.stop
-              >
-                <span class="dot" />
-                <code class="c-sha">{{ c.sha }}</code>
-                <span class="c-sub">{{ c.subject }}</span>
-              </div>
-            </div>
-            <span
-              class="port"
-              :class="{ live: pendingLink() && link?.from === n.key }"
-              :title="
-                branchOf(n.key)?.remote
-                  ? '拖到本地卡片 = 拉取（也可以点一下这里，再点目标卡）'
-                  : '拖到本地卡片 = 合并；拖到远程卡片 = 推送（也可以点一下这里，再点目标卡）'
-              "
-              @pointerdown.stop="beginLink($event, n.key)"
-              @click.stop
-            />
-          </article>
-
-          <div v-if="!nodes.length" class="canvas-empty">
-            <GcIcon name="drag" :size="18" />
-            <b>从左侧把分支拖进来</b>
-            <span>
-              画布只放你这轮要动的分支。卡片之间的线就是操作：合并、推送、拉取，或者把某次提交拣选过去。
-              抓取对全部分支生效，用左上角的 Fetch 按钮。
+              <span class="muted">{{ stagedFiles.length }}</span>
             </span>
           </div>
-
-          <div v-if="pendingLink()" class="stage-hint">
-            已拿起 {{ link?.from }} 的线 · 点一张卡片接上 · 点空白处取消
-          </div>
-        </div>
-      </section>
-
-      <aside class="side">
-        <section class="work gc-card">
-          <div class="col-head"><b>工作区</b><span class="muted">提交 / Stash</span></div>
-          <el-input
-            v-model="commitMessage"
-            size="small"
-            type="textarea"
-            :rows="2"
-            resize="none"
-            placeholder="提交信息（只提交暂存区）"
-            class="commit-input"
-          />
-          <div class="work-actions">
-            <el-button size="small" type="primary" :disabled="!stagedFiles.length" @click="doCommit">
-              提交 {{ stagedFiles.length ? `(${stagedFiles.length})` : '' }}
-            </el-button>
-            <el-button size="small" :disabled="!files.length" @click="doStash">Stash</el-button>
-          </div>
-        </section>
-
-        <section class="files gc-card">
-          <div class="col-head"><b>更改与暂存</b><span class="muted">拖动换区</span></div>
-          <div class="zone-label">
-            <span>暂存</span><span class="muted">{{ stagedFiles.length }}</span>
-          </div>
           <div
-            class="drop-zone"
+            :ref="(el) => setZoneRef('stage', el)"
+            class="drop-zone ws-zone"
             :class="{ hot: over === 'stage', armed: dragging?.kind === 'file' && !dragging.staged }"
+            @pointerdown="onZonePointerDown($event, true, $event.currentTarget)"
             @dragover="onDragOver($event, 'stage', dragging?.kind === 'file' && !dragging.staged)"
             @dragleave="onDragLeave($event, 'stage')"
             @drop="onDropZone($event, true)"
           >
             <div
               v-for="f in stagedFiles"
-              :key="'s-' + f.path"
+              :key="'ws-s-' + f.path"
               class="file-row"
+              :class="{ picked: isPicked(f.path) }"
+              :data-file-path="f.path"
               draggable="true"
-              @dragstart="onDragStart($event, { kind: 'file', path: f.path, staged: true })"
+              @dragstart="onDragStart($event, { kind: 'file', ...filesToDrag(f.path, true) })"
               @dragend="onDragEnd"
             >
+              <input type="checkbox" class="file-pick" :checked="isPicked(f.path)" @click.stop="togglePick(f.path)" />
               <span class="badge add">{{ f.status }}</span>
               <span class="f-path mono">{{ f.path }}</span>
             </div>
-            <div v-if="!stagedFiles.length" class="drop-hint">拖文件到这里暂存</div>
+            <div v-if="!stagedFiles.length" class="drop-hint">拖文件到这里暂存，或在空白处按住左键框选</div>
+            <div v-if="isMarqueeing(true)" class="marquee" :style="marqueeStyle()" />
           </div>
 
           <div class="zone-label">
-            <span>更改</span><span class="muted">{{ changedFiles.length }}</span>
+            <span>更改</span>
+            <span class="zone-ctl">
+              <button class="pick-all" :disabled="!changedFiles.length" @click="togglePickAll(false)">
+                {{ pickCountOf(false) && pickCountOf(false) === changedFiles.length ? '取消全选' : '全选' }}
+              </button>
+              <span class="muted">{{ changedFiles.length }}</span>
+            </span>
           </div>
           <div
-            class="drop-zone grow"
+            :ref="(el) => setZoneRef('change', el)"
+            class="drop-zone ws-zone grow"
             :class="{ hot: over === 'unstage', armed: dragging?.kind === 'file' && dragging.staged }"
+            @pointerdown="onZonePointerDown($event, false, $event.currentTarget)"
             @dragover="onDragOver($event, 'unstage', dragging?.kind === 'file' && dragging.staged)"
             @dragleave="onDragLeave($event, 'unstage')"
             @drop="onDropZone($event, false)"
           >
             <div
               v-for="f in changedFiles"
-              :key="'c-' + f.path"
+              :key="'ws-c-' + f.path"
               class="file-row"
+              :class="{ picked: isPicked(f.path) }"
+              :data-file-path="f.path"
               draggable="true"
-              @dragstart="onDragStart($event, { kind: 'file', path: f.path, staged: false })"
+              @dragstart="onDragStart($event, { kind: 'file', ...filesToDrag(f.path, false) })"
               @dragend="onDragEnd"
             >
+              <input type="checkbox" class="file-pick" :checked="isPicked(f.path)" @click.stop="togglePick(f.path)" />
               <span class="badge" :class="{ new: f.status === '?' }">{{ f.status }}</span>
               <span class="f-path mono">{{ f.path }}</span>
             </div>
             <div v-if="!changedFiles.length" class="drop-hint">工作区干净</div>
+            <div v-if="isMarqueeing(false)" class="marquee" :style="marqueeStyle()" />
           </div>
+
+          <p v-if="pickCountOf(true) || pickCountOf(false)" class="pick-hint">
+            已勾选 {{ pickCountOf(true) + pickCountOf(false) }} 个；拖任意一个已勾选的文件即整批移动。
+          </p>
         </section>
 
-        <section class="log gc-card">
-          <div class="col-head">
-            <b>拦截记录</b>
-            <span class="muted">{{ logs.length }} 条</span>
+        <aside class="side">
+          <section class="work gc-card">
+            <div class="col-head">
+              <b>工作区</b>
+              <span class="muted">提交 / Stash</span>
+            </div>
+            <p v-if="!headBranch" class="panel-empty">仓库没有检出的本地分支。</p>
+            <template v-else>
+              <p class="scope-note">文件来自真实工作区，提交只包含暂存区。</p>
+              <el-input
+                v-model="commitMessage"
+                size="small"
+                type="textarea"
+                :rows="3"
+                resize="none"
+                placeholder="提交信息（只提交暂存区）"
+                class="commit-input"
+              />
+              <div class="work-actions">
+                <el-button size="small" type="primary" :disabled="!stagedFiles.length" @click="doCommit">
+                  提交 {{ stagedFiles.length ? `(${stagedFiles.length})` : '' }}
+                </el-button>
+                <el-button size="small" :disabled="!files.length" @click="doStash">Stash</el-button>
+              </div>
+            </template>
+          </section>
+        </aside>
+      </template>
+
+      <!-- 画布模式：连线入队，右侧是操作流（两者都属于画布模式，工作区模式不渲染） -->
+      <template v-else>
+        <section class="canvas gc-card">
+          <div class="canvas-head">
+            <b>操作画布</b>
+            <span class="muted">怎么用：① 左栏把分支拖进来 ② 按住卡片右缘的圆点，拖到另一张卡上松手</span>
           </div>
-          <div class="covered">
-            <span v-for="c in covered" :key="c.tool" class="cov" :class="{ on: c.touched }">{{ c.label }}</span>
-          </div>
-          <div class="log-list">
-            <div v-for="l in logs" :key="l.id" class="log-row" :class="{ blocked: l.blocked }">
-              <span class="l-time mono">{{ l.time }}</span>
-              <span class="l-body">
-                <span class="l-label">{{ l.label }}</span>
-                <span class="l-cmd mono">{{ l.tool }} · {{ l.command }}</span>
-                <span class="l-detail">{{ l.detail }}</span>
-              </span>
+
+          <div
+            ref="stageEl"
+            class="stage"
+            :class="{
+              armed: stageAccepts(dragging),
+              hot: over === 'stage',
+              linking: Boolean(link?.armed),
+              picking: pendingLink()
+            }"
+            @dragover="onDragOver($event, 'stage', stageAccepts(dragging))"
+            @dragleave="onDragLeave($event, 'stage')"
+            @drop="onDropStage"
+            @pointerdown="onStagePointerDown"
+          >
+            <svg class="edges" aria-hidden="true">
+              <defs>
+                <marker
+                  id="drag-arrow"
+                  viewBox="0 0 10 10"
+                  refX="9"
+                  refY="5"
+                  markerWidth="7"
+                  markerHeight="7"
+                  orient="auto-start-reverse"
+                >
+                  <path d="M 0 0 L 10 5 L 0 10 z" fill="context-stroke" />
+                </marker>
+              </defs>
+              <path
+                v-for="e in edgeViews"
+                :key="e.id"
+                :d="e.d"
+                class="edge"
+                :class="[e.kind, { hot: hoverEdgeId === e.id }]"
+                marker-end="url(#drag-arrow)"
+              />
+              <!-- 透明加宽的命中路径：线本身太细，直接命中很难点中 -->
+              <path
+                v-for="e in edgeViews"
+                :key="'hit-' + e.id"
+                :d="e.d"
+                class="edge-hit"
+                @pointerenter="onEdgeHover(e.id)"
+                @pointermove="onEdgeHover(e.id)"
+                @pointerleave="onEdgeLeave"
+              />
+              <path v-if="linkView" :d="linkView.d" class="edge-link" marker-end="url(#drag-arrow)" />
+            </svg>
+
+            <!--
+            线中点的标签。悬停这条线时原地换成 ×，点它撤掉这一步。
+            位置固定取曲线 t=0.5 的真实点，不跟随鼠标。
+          -->
+            <template v-for="e in edgeViews" :key="'lab-' + e.id">
               <button
-                v-if="l.edgeId"
-                class="log-x"
-                title="撤掉这一步，目标卡片的提交一起回退"
-                @click.stop="removeEdge(l.edgeId)"
+                v-if="hoverEdgeId === e.id && !link?.armed"
+                class="edge-label edge-del"
+                :style="{ left: e.mx + 'px', top: e.my + 'px' }"
+                title="撤掉这一步，目标卡片的提交与右侧记录一起回退"
+                @pointerenter="onDeleteHover"
+                @click.stop="onDeleteClick(e.id)"
               >
                 ×
               </button>
+              <div v-else class="edge-label" :class="e.kind" :style="{ left: e.mx + 'px', top: e.my + 'px' }">
+                {{ e.label }}
+              </div>
+            </template>
+
+            <article
+              v-for="n in nodes"
+              :key="n.key"
+              class="node"
+              :class="{
+                remote: branchOf(n.key)?.remote,
+                head: metaOf(n.key)?.isCurrent,
+                focused: selected === n.key,
+                moving: movingKey === n.key,
+                'link-ok': linkOk(n.key),
+                'link-hover': link?.hover === n.key,
+                'link-bad': linkBad(n.key)
+              }"
+              :style="{ left: n.x + 'px', top: n.y + 'px' }"
+              :data-node-key="n.key"
+              @click.stop="onNodeClick(n.key)"
+            >
+              <header class="node-head" @pointerdown="beginNodeDrag($event, n)">
+                <GcIcon :name="branchOf(n.key)?.remote ? 'remote' : 'branch'" :size="12" class="lane-ico" />
+                <span class="lane-name mono">{{ n.key }}</span>
+                <span v-if="branchOf(n.key)?.ahead" class="ahead">↑{{ branchOf(n.key)?.ahead }}</span>
+                <span v-if="metaOf(n.key)?.isCurrent" class="cur-tag">当前</span>
+                <span v-if="receivedLabel(n.key)" class="op-flag">{{ receivedLabel(n.key) }}</span>
+                <span v-if="queuedCountOf(n.key)" class="pending-flag">+{{ queuedCountOf(n.key) }} 待执行</span>
+                <button class="node-x" title="移出画布" @click.stop="removeNode(n.key)">×</button>
+              </header>
+              <div v-if="tagsOf(n.key).length" class="node-tags">
+                <span v-for="t in tagsOf(n.key)" :key="t" class="tag-chip">tag {{ t }}</span>
+              </div>
+              <div class="node-commits">
+                <div
+                  v-for="c in commitsOf(n.key)"
+                  :key="c.sha"
+                  class="commit-row"
+                  :title="`${c.sha} ${c.subject}（拖到本地卡片 = 拣选；也可以点一下再点目标卡）`"
+                  @pointerdown.stop="beginLink($event, n.key, c)"
+                  @click.stop
+                >
+                  <span class="dot" />
+                  <code class="c-sha">{{ c.sha }}</code>
+                  <span class="c-sub">{{ c.subject }}</span>
+                </div>
+              </div>
+              <span
+                class="port"
+                :class="{ live: pendingLink() && link?.from === n.key }"
+                :title="
+                  branchOf(n.key)?.remote
+                    ? '拖到本地卡片 = 拉取（也可以点一下这里，再点目标卡）'
+                    : '拖到本地卡片 = 合并；拖到远程卡片 = 推送（也可以点一下这里，再点目标卡）'
+                "
+                @pointerdown.stop="beginLink($event, n.key)"
+                @click.stop
+              />
+            </article>
+
+            <div v-if="!nodes.length" class="canvas-empty">
+              <GcIcon name="drag" :size="18" />
+              <b>从左侧把分支拖进来</b>
+              <span>
+                画布只放你这轮要动的分支。卡片之间的线就是操作：合并、推送、拉取，或者把某次提交拣选过去。 分支级的拉取
+                / 推送在左栏右键里。
+              </span>
             </div>
-            <div v-if="!logs.length" class="log-empty">
-              <template v-if="nodes.length">
-                画布上还没有放行的操作。拉一条线并确认后，这里会出现可以撤掉的一行。
-              </template>
-              <template v-else>
-                从左侧拖一张分支卡进场，再从它右缘的圆点拉一条线到另一张卡。每次操作都会先在这里记一笔，放行也只改本页。
-              </template>
+
+            <div v-if="pendingLink()" class="stage-hint">
+              已拿起 {{ link?.from }} 的线 · 点一张卡片接上 · 点空白处取消
             </div>
           </div>
         </section>
-      </aside>
+
+        <aside class="side">
+          <section class="log gc-card">
+            <div class="col-head">
+              <b>操作流</b>
+              <span class="muted">待执行 {{ queue.length }} 条 · 已执行 {{ ops.length }} 条</span>
+            </div>
+
+            <div v-if="queue.length" class="queue-list">
+              <div
+                v-for="(q, i) in queue"
+                :key="q.id"
+                class="queue-row"
+                :class="{
+                  running: runningId === q.id,
+                  blocked: blockedId === q.id,
+                  skipped: skippedIds.includes(q.id)
+                }"
+              >
+                <span class="q-index">{{ i + 1 }}</span>
+                <span class="q-body">
+                  <span class="q-label">
+                    <b>{{ q.label }}</b>
+                    <span class="mono">{{ q.from }} → {{ q.to }}</span>
+                  </span>
+                  <span class="q-cmd mono">{{ q.command }}</span>
+                  <span v-if="blockedId === q.id" class="q-state danger">冲突，待人工解决</span>
+                  <span v-else-if="runningId === q.id" class="q-state">执行中…</span>
+                  <span v-else-if="skippedIds.includes(q.id)" class="q-state muted">未执行</span>
+                </span>
+                <span class="q-actions">
+                  <button title="上移" @click.stop="moveQueued(q.id, -1)">↑</button>
+                  <button title="下移" @click.stop="moveQueued(q.id, 1)">↓</button>
+                  <button class="danger" title="移出队列（不动仓库）" @click.stop="removeQueued(q.id)">×</button>
+                </span>
+              </div>
+            </div>
+            <p v-else class="queue-empty">画布上连一条线就会加到这里。连完一批再点「执行全部」，中途不逐步执行。</p>
+
+            <!-- 冲突停下：人工解决后从这里继续 -->
+            <div v-if="blockedId" class="queue-conflict">
+              <b>第 {{ queue.findIndex((q) => q.id === blockedId) + 1 }} 步冲突，已停下。</b>
+              <span>在工作区解决冲突后点「继续执行」；也可以放弃剩余。</span>
+              <div class="queue-conflict-actions">
+                <el-button size="small" type="primary" @click="runQueue">继续执行</el-button>
+                <el-button size="small" @click="clearQueue">放弃剩余</el-button>
+              </div>
+            </div>
+
+            <div class="queue-actions">
+              <el-button size="small" type="primary" :disabled="!queue.length || Boolean(runningId)" @click="runQueue">
+                执行全部 {{ queue.length ? `(${queue.length})` : '' }}
+              </el-button>
+              <el-button size="small" :disabled="!queue.length || Boolean(runningId)" @click="clearQueue">
+                清空队列
+              </el-button>
+            </div>
+
+            <p class="scope-note">
+              画布只做跨分支关系：合并 / 推送 / 拉取 / 拣选。检出、删除、标签等分支级操作在左栏右键里。
+            </p>
+
+            <div class="covered" title="已执行过的画布操作（只读提示，不可点）">
+              <span class="covered-label">已执行</span>
+              <span v-for="c in covered" :key="c.tool" class="cov" :class="{ on: c.touched }">{{ c.label }}</span>
+            </div>
+
+            <div class="log-list">
+              <div v-for="l in logs" :key="l.id" class="log-row" :class="{ blocked: l.blocked }">
+                <span class="l-time mono">{{ l.time }}</span>
+                <span class="l-body">
+                  <span class="l-label">{{ l.label }}</span>
+                  <span class="l-cmd mono">{{ l.tool }} · {{ l.command }}</span>
+                  <span class="l-detail">{{ l.detail }}</span>
+                </span>
+                <button
+                  v-if="l.edgeId"
+                  class="log-x"
+                  title="撤掉这一步，目标卡片的提交一起回退"
+                  @click.stop="removeEdge(l.edgeId)"
+                >
+                  ×
+                </button>
+              </div>
+              <div v-if="!logs.length" class="log-empty">
+                <template v-if="nodes.length">
+                  还没有执行过任何操作。连线进队列后点「执行全部」，执行过的会出现在这里，可以撤。
+                </template>
+                <template v-else> 从左侧拖一张分支卡进场，再从它右缘的圆点拉一条线到另一张卡。 </template>
+              </div>
+            </div>
+          </section>
+        </aside>
+      </template>
     </div>
 
     <footer class="note-bar">
@@ -1919,29 +2421,34 @@ onBeforeUnmount(() => {
       @cancel="onCancel"
     />
 
-    <!-- 卡片 ⋯ 菜单（挂 body 之外也行，这里放页内绝对定位，坐标是 client 坐标） -->
+    <!-- 左栏分支右键菜单 -->
     <Teleport to="body">
       <ul
-        v-if="cardMenuFor"
+        v-if="catMenuFor"
         class="card-menu"
-        :style="{ left: cardMenuPos.x + 'px', top: cardMenuPos.y + 'px' }"
+        :style="{ left: catMenuPos.x + 'px', top: catMenuPos.y + 'px' }"
         @click.stop
       >
-        <template v-if="branchOf(cardMenuFor)?.remote">
-          <li @click="onCardMenu('branch')">从它新建分支…</li>
-          <li @click="onCardMenu('tag')">打标签…</li>
+        <template v-if="metaOf(catMenuFor)?.isCurrent">
+          <li @click="onCatMenu('pull')">拉取</li>
+          <li @click="onCatMenu('push')">推送</li>
+          <li @click="onCatMenu('fetch')">抓取</li>
+        </template>
+        <template v-else-if="branchOf(catMenuFor)?.remote">
+          <li @click="onCatMenu('checkout-as')">检出为本地分支</li>
+          <li @click="onCatMenu('merge')">合并到当前分支</li>
+          <li @click="onCatMenu('fetch')">抓取</li>
+          <li @click="onCatMenu('pull')">拉取到本地分支</li>
         </template>
         <template v-else>
-          <li
-            :class="{ disabled: selected === cardMenuFor }"
-            @click="selected === cardMenuFor ? null : onCardMenu('checkout')"
-          >
-            检出（设为当前）{{ selected === cardMenuFor ? '· 已是当前' : '' }}
-          </li>
-          <li @click="onCardMenu('branch')">新建分支…</li>
-          <li @click="onCardMenu('tag')">打标签…</li>
-          <li class="danger" @click="onCardMenu('delete')">删除</li>
-          <li class="danger" @click="onCardMenu('delete-force')">强制删除</li>
+          <li @click="onCatMenu('checkout')">检出（设为当前）</li>
+          <li @click="onCatMenu('merge')">合并到当前分支</li>
+          <li @click="onCatMenu('push')">推送</li>
+          <li @click="onCatMenu('pull')">拉取</li>
+          <li @click="onCatMenu('fetch')">抓取</li>
+          <li @click="onCatMenu('tag')">打标签…</li>
+          <li class="danger" @click="onCatMenu('delete')">删除</li>
+          <li class="danger" @click="onCatMenu('delete-force')">强制删除</li>
         </template>
       </ul>
     </Teleport>
@@ -2338,8 +2845,13 @@ onBeforeUnmount(() => {
 .node.remote {
   background: color-mix(in srgb, var(--gc-accent) 6%, var(--gc-overlay));
 }
-.node.current {
+/* 仓库真实检出的分支：只有这一张卡该有「当前」标识 */
+.node.head {
   border-color: var(--gc-accent-weak-strong);
+}
+/* 画布上点选的那张（只影响视觉焦点，不代表当前分支） */
+.node.focused {
+  box-shadow: 0 0 0 1px var(--gc-line-strong) inset;
 }
 .node.moving {
   box-shadow: var(--gc-glow-sm);
@@ -2383,6 +2895,7 @@ onBeforeUnmount(() => {
   flex: none;
 }
 .node-x {
+  margin-left: auto;
   border: 0;
   background: transparent;
   color: var(--gc-text-3);
@@ -2397,22 +2910,15 @@ onBeforeUnmount(() => {
   color: var(--gc-red);
   background: var(--gc-red-weak);
 }
-/* 标题栏右侧的 ⋯：检出 / 新建 / 删除 / 打标签 */
-.node-more {
-  margin-left: auto;
-  border: 0;
-  background: transparent;
-  color: var(--gc-text-3);
-  cursor: pointer;
-  font-size: 13px;
-  line-height: 1;
-  padding: 0 3px;
+/* 卡片上的「+n 待执行」：队列里还有几条与它相关的操作没跑 */
+.pending-flag {
+  font-size: var(--gc-fs-micro);
+  color: var(--gc-amber);
+  background: var(--gc-amber-weak);
   border-radius: 3px;
+  padding: 0 5px;
+  line-height: 15px;
   flex: none;
-}
-.node-more:hover {
-  color: var(--gc-accent-text);
-  background: var(--gc-accent-weak);
 }
 .node-tags {
   display: flex;
@@ -2610,6 +3116,267 @@ onBeforeUnmount(() => {
   min-height: 0;
   overflow: hidden;
 }
+/* 顶部模式切换：工作区 / 画布（整页两套布局，不是右栏 Tab） */
+.mode-switch {
+  display: flex;
+  gap: 2px;
+  padding: 2px;
+  border: 1px solid var(--gc-line);
+  border-radius: 6px;
+  background: var(--gc-card);
+  flex: none;
+}
+.mode-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border: 0;
+  border-radius: 4px;
+  padding: 3px 10px;
+  background: transparent;
+  color: var(--gc-text-3);
+  font: inherit;
+  font-size: var(--gc-fs-meta);
+  cursor: pointer;
+}
+.mode-btn:hover {
+  color: var(--gc-text-2);
+}
+.mode-btn.on {
+  background: var(--gc-accent-weak);
+  color: var(--gc-accent-text);
+}
+.mode-count {
+  font-size: var(--gc-fs-micro);
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--gc-amber-weak);
+  color: var(--gc-amber);
+}
+/* 队列 */
+.queue-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 6px 0;
+  max-height: 42%;
+  overflow: auto;
+}
+.queue-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 5px 6px;
+  border: 1px solid var(--gc-line);
+  border-radius: 5px;
+  background: var(--gc-overlay);
+}
+.queue-row.running {
+  border-color: var(--gc-accent);
+  box-shadow: var(--gc-glow-sm);
+}
+.queue-row.blocked {
+  border-color: var(--gc-red);
+  background: var(--gc-red-weak);
+}
+.queue-row.skipped {
+  opacity: 0.5;
+}
+.q-index {
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  font-size: var(--gc-fs-micro);
+  background: var(--gc-line-weak);
+  color: var(--gc-text-3);
+  flex: none;
+}
+.q-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.q-label {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  font-size: var(--gc-fs-meta);
+  color: var(--gc-text);
+  overflow: hidden;
+}
+.q-label b {
+  flex: none;
+  color: var(--gc-accent-text);
+  font-weight: 500;
+}
+.q-label .mono {
+  font-family: 'JetBrains Mono', Consolas, monospace;
+  font-size: var(--gc-fs-micro);
+  color: var(--gc-text-3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.q-cmd {
+  font-size: var(--gc-fs-micro);
+  color: var(--gc-text-3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.q-state {
+  font-size: var(--gc-fs-micro);
+  color: var(--gc-accent-text);
+}
+.q-state.danger {
+  color: var(--gc-red);
+}
+.q-state.muted {
+  color: var(--gc-text-3);
+}
+.q-actions {
+  display: flex;
+  gap: 1px;
+  flex: none;
+}
+.q-actions button {
+  border: 0;
+  background: transparent;
+  color: var(--gc-text-3);
+  cursor: pointer;
+  font-size: 11px;
+  line-height: 1;
+  padding: 2px 4px;
+  border-radius: 3px;
+}
+.q-actions button:hover {
+  background: var(--gc-line-weak);
+  color: var(--gc-text-2);
+}
+.q-actions button.danger:hover {
+  background: var(--gc-red-weak);
+  color: var(--gc-red);
+}
+.queue-empty {
+  margin: 6px 0;
+  font-size: var(--gc-fs-meta);
+  color: var(--gc-text-3);
+  line-height: 1.6;
+}
+.queue-conflict {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 6px 0;
+  padding: 7px 8px;
+  border: 1px solid var(--gc-red);
+  border-radius: 5px;
+  background: var(--gc-red-weak);
+  font-size: var(--gc-fs-meta);
+}
+.queue-conflict b {
+  color: var(--gc-red);
+}
+.queue-conflict span {
+  color: var(--gc-text-2);
+  line-height: 1.5;
+}
+.queue-conflict-actions {
+  display: flex;
+  gap: 6px;
+}
+.queue-actions {
+  display: flex;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+/* 工作区模式的两栏 */
+.ws-files {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-height: 0;
+  padding: 10px;
+  border: 1px solid var(--gc-line);
+  border-radius: 6px;
+  background: var(--gc-card);
+}
+.ws-zone {
+  min-height: 80px;
+}
+.zone-ctl {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.pick-all {
+  border: 0;
+  background: transparent;
+  color: var(--gc-accent-text);
+  font: inherit;
+  font-size: var(--gc-fs-micro);
+  cursor: pointer;
+  padding: 0 2px;
+  border-radius: 3px;
+}
+.pick-all:hover:not(:disabled) {
+  background: var(--gc-accent-weak);
+}
+.pick-all:disabled {
+  color: var(--gc-text-3);
+  cursor: default;
+}
+.file-pick {
+  width: 12px;
+  height: 12px;
+  margin: 0;
+  flex: none;
+  accent-color: var(--gc-accent);
+  cursor: pointer;
+}
+.file-row.picked {
+  background: var(--gc-accent-weak);
+}
+.pick-hint {
+  margin: 4px 0 0;
+  font-size: var(--gc-fs-micro);
+  color: var(--gc-accent-text);
+}
+.scope-note {
+  margin: 0 0 6px;
+  font-size: var(--gc-fs-micro);
+  color: var(--gc-text-3);
+  line-height: 1.5;
+}
+.panel-empty {
+  margin: 0;
+  font-size: var(--gc-fs-meta);
+  color: var(--gc-text-3);
+}
+.cur-untracked {
+  font-size: var(--gc-fs-micro);
+  color: var(--gc-text-3);
+}
+/* 左栏里标出「当前」分支，与画布焦点区分 */
+.head-chip {
+  font-size: var(--gc-fs-micro);
+  color: var(--gc-accent-text);
+  background: var(--gc-accent-weak);
+  border-radius: 3px;
+  padding: 0 4px;
+  line-height: 14px;
+  flex: none;
+}
+.cat-row.focused {
+  background: var(--gc-line-weak);
+}
+.cat-row.head .lane-name {
+  color: var(--gc-accent-text);
+}
 .pad {
   flex: none;
   padding: 8px;
@@ -2663,6 +3430,7 @@ onBeforeUnmount(() => {
   margin: 6px 0 3px;
 }
 .drop-zone {
+  position: relative;
   display: flex;
   flex-direction: column;
   gap: 1px;
@@ -2673,6 +3441,19 @@ onBeforeUnmount(() => {
   transition:
     border-color 0.12s,
     background 0.12s;
+}
+/* 框选框：在列表空白处按住左键拉出来的矩形 */
+.marquee {
+  position: absolute;
+  z-index: 3;
+  border: 1px solid var(--gc-accent);
+  background: var(--gc-accent-weak);
+  border-radius: 2px;
+  pointer-events: none;
+}
+/* 框选时不要顺带选中文字 */
+.drop-zone :deep(*) {
+  user-select: none;
 }
 .drop-zone.grow {
   flex: 1;
@@ -2758,6 +3539,11 @@ onBeforeUnmount(() => {
   color: var(--gc-accent-text);
   border-color: var(--gc-accent-weak-strong);
   background: var(--gc-accent-weak);
+}
+.covered-label {
+  font-size: var(--gc-fs-micro);
+  color: var(--gc-text-3);
+  line-height: 16px;
 }
 .log-list {
   flex: 1;
