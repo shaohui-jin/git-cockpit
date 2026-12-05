@@ -126,17 +126,6 @@ const blockedId = ref('');
 const skippedIds = ref<string[]>([]);
 /** 由人工解决后跳过的条目 id（用于队列行显示「已解决」） */
 const solvedIds = ref<string[]>([]);
-/** fetch 与「被取消的拦截」：不参与重放，只进日志 */
-interface SideEvent {
-  id: number;
-  time: string;
-  blocked: boolean;
-  label: string;
-  tool: string;
-  command: string;
-  detail: string;
-}
-const events = ref<SideEvent[]>([]);
 
 /** 画布卡片：只存位置 */
 const nodes = ref<CanvasNode[]>([]);
@@ -514,7 +503,6 @@ function storeKey(): string {
 function loadBoard(): void {
   nodes.value = [];
   ops.value = [];
-  events.value = [];
   try {
     const raw = sessionStorage.getItem(storeKey());
     if (!raw) return;
@@ -522,20 +510,17 @@ function loadBoard(): void {
       v?: number;
       nodes?: CanvasNode[];
       ops?: CanvasEdge[];
-      events?: SideEvent[];
     };
-    // v1 只有 nodes/edges，里面可能带已废弃的 fetch 边；直接丢弃重建
-    if (data?.v !== 2) return;
+    // v1 是旧的 fetch 边模型、v2 带工作区 events；都直接丢弃，等于清空重来
+    if (data?.v !== 3) return;
     const names = new Set(meta.value.map((m) => m.name));
     nodes.value = (data.nodes ?? [])
       .filter((n) => n && names.has(n.key))
       .map((n) => ({ key: n.key, x: Number(n.x) || 0, y: Number(n.y) || 0 }));
     const keys = new Set(nodes.value.map((n) => n.key));
     ops.value = (data.ops ?? []).filter((o) => o && keys.has(o.from) && keys.has(o.to));
-    events.value = (data.events ?? []).filter((e) => Boolean(e));
     // id 要接在恢复的数据之后，避免新建的线与旧线撞号
     edgeSeq = ops.value.reduce((m, o) => Math.max(m, Number(String(o.id).replace(/\D/g, '')) || 0), 0);
-    logSeq = events.value.reduce((m, e) => Math.max(m, Number(e.id) || 0), 0);
   } catch {
     /* 解析失败就当空画布 */
   }
@@ -543,16 +528,15 @@ function loadBoard(): void {
 
 function saveBoard(): void {
   try {
-    sessionStorage.setItem(
-      storeKey(),
-      JSON.stringify({ v: 2, nodes: nodes.value, ops: ops.value, events: events.value })
-    );
+    // 只存画布本身：卡片位置与画布上执行过的操作。
+    // 工作区的即时操作不进这里（操作流只记画布），队列也不落盘。
+    sessionStorage.setItem(storeKey(), JSON.stringify({ v: 3, nodes: nodes.value, ops: ops.value }));
   } catch {
     /* sessionStorage 不可用时只留在内存 */
   }
 }
 
-watch([nodes, ops, events], saveBoard, { deep: true });
+watch([nodes, ops], saveBoard, { deep: true });
 
 /**
  * 待执行队列不落盘（见方案 11.2）：刷新就丢。
@@ -575,6 +559,77 @@ watch(
 
 /* ---------------- 卡片 ---------------- */
 
+/** 每张卡片当前想显示多少条提交（默认 5）；展开时 +20 */
+const COMMIT_PAGE = 5;
+const COMMIT_STEP = 20;
+const commitDepth = ref<Record<string, number>>({});
+/** 该分支是否已经拉过完整历史（拉过之后就不再请求） */
+const historyLoaded = ref<Set<string>>(new Set());
+/** 正在展开的分支（防重复点击） */
+const expandingKey = ref('');
+
+function depthOf(key: string): number {
+  return commitDepth.value[key] ?? COMMIT_PAGE;
+}
+
+/** 卡片上显示的提交：按当前深度切片 */
+function commitsOf(key: string): SimCommit[] {
+  return (branchOf(key)?.commits ?? []).slice(0, depthOf(key));
+}
+
+/** 这条分支的提交是否已经全部显示（用于禁用「展开更多」） */
+function historyExhausted(key: string): boolean {
+  const total = branchOf(key)?.commits.length ?? 0;
+  return historyLoaded.value.has(key) && depthOf(key) >= total;
+}
+
+/** 还剩多少条没显示（未知时返回 null） */
+function remainingCommits(key: string): number | null {
+  if (!historyLoaded.value.has(key)) return null;
+  return Math.max(0, (branchOf(key)?.commits.length ?? 0) - depthOf(key));
+}
+
+/**
+ * 展开更多提交。
+ *
+ * 第一次展开时用 getLog 按分支拉完整历史（不受分支图 200 节点限制），
+ * 同时把 base 里该分支的提交换成完整列表——这样重放与展示同源，
+ * 拣选一条很老的提交也能正确出现在目标分支上。
+ */
+async function expandCommits(key: string): Promise<void> {
+  const id = repos.currentId;
+  if (id === null) return;
+  if (expandingKey.value) return;
+  expandingKey.value = key;
+  try {
+    if (!historyLoaded.value.has(key)) {
+      const list = await api.getLog(id, { to: key, maxCount: 10000 });
+      const full: SimCommit[] = list.map((c) => ({
+        sha: c.shortHash || shortSha(c.hash),
+        subject: c.subject || (c.message.split('\n')[0] ?? '')
+      }));
+      if (full.length) {
+        const st = base.value.get(key);
+        const next = new Map(base.value);
+        next.set(key, { commits: full, ahead: st?.ahead ?? 0 });
+        base.value = next;
+      }
+      historyLoaded.value = new Set([...historyLoaded.value, key]);
+    }
+    commitDepth.value = { ...commitDepth.value, [key]: depthOf(key) + COMMIT_STEP };
+    await nextTick();
+    // DOM 已更新：重新量高度，再把它夹回可视区
+    measureNode(key);
+    await nextTick();
+    const n = nodeOf(key);
+    if (n) n.y = clamp(n.y, 0, stageH.value - nodeHeight(key));
+  } catch (err) {
+    ElMessage.error(`读取提交失败：${err instanceof Error ? err.message : String(err)}`);
+  } finally {
+    expandingKey.value = '';
+  }
+}
+
 function nodeOf(key: string): CanvasNode | undefined {
   return nodes.value.find((n) => n.key === key);
 }
@@ -583,14 +638,53 @@ function branchOf(key: string): SimBranch | undefined {
   return byName.value.get(key);
 }
 
-function commitsOf(key: string): SimCommit[] {
-  return branchOf(key)?.commits ?? [];
+/** 提交区最大高度：与 .node-commits 的 max-height 保持一致（12 行 × 22px） */
+const COMMIT_LIST_MAX = 264;
+
+/**
+ * 卡片的真实高度（由模板测得）。
+ *
+ * 不再用常量估算：`.node-commits` 的 padding、`.commit-more` 的 margin、
+ * 提交行之间的 gap 都会让实际高度比算式多几像素，估算值一偏，
+ * 连线的中线就不在卡片正中，两侧看起来对不齐。
+ */
+const nodeHeights = ref<Record<string, number>>({});
+const measuredEls = new Map<string, HTMLElement>();
+
+function setNodeEl(key: string, el: unknown): void {
+  const node = el as HTMLElement | null;
+  if (!node) return;
+  measuredEls.set(key, node);
+  measureNode(key);
 }
 
-function nodeHeight(key: string): number {
-  const tagRow = tagsOf(key).length ? 20 : 0;
-  return HEAD_H + commitsOf(key).length * COMMIT_H + tagRow + PAD_B;
+function measureNode(key: string): void {
+  const el = measuredEls.get(key);
+  if (!el) return;
+  const h = el.offsetHeight;
+  if (h && nodeHeights.value[key] !== h) {
+    nodeHeights.value = { ...nodeHeights.value, [key]: h };
+  }
 }
+
+/** 先取实测高度，量不到时退回估算（首帧 / 未在画布上） */
+function nodeHeight(key: string): number {
+  const measured = nodeHeights.value[key];
+  if (measured) return measured;
+  const tagRow = tagsOf(key).length ? 20 : 0;
+  const listH = Math.min(commitsOf(key).length * COMMIT_H, COMMIT_LIST_MAX);
+  return HEAD_H + listH + tagRow + 19 + PAD_B;
+}
+
+/** 卡片内容变了（加标签、展开提交、切分支）就重测，让连线中线跟着走 */
+watch(
+  [() => tags.value.length, commitDepth],
+  async () => {
+    await nextTick();
+    for (const key of measuredEls.keys()) measureNode(key);
+  },
+  { deep: true }
+);
 
 function clamp(v: number, lo: number, hi: number): number {
   if (hi < lo) return lo;
@@ -651,7 +745,17 @@ function queuedCountOf(key: string): number {
 }
 
 /** 从画布上撤掉一条线：只是把这条操作从序列里去掉，其余全部重放 */
+/** 撤掉一条线：已执行的回退历史，待执行的只是移出队列 */
 function removeEdge(id: string): void {
+  const inQueue = queue.value.find((q) => q.id === id);
+  if (inQueue) {
+    queue.value = queue.value.filter((q) => q.id !== id);
+    blockedId.value = blockedId.value === id ? '' : blockedId.value;
+    skippedIds.value = skippedIds.value.filter((s) => s !== id);
+    if (hoverEdgeId.value === id) hoverEdgeId.value = '';
+    ElMessage.info(`已从操作流移出「${inQueue.label}」`);
+    return;
+  }
   const op = ops.value.find((o) => o.id === id);
   ops.value = ops.value.filter((o) => o.id !== id);
   if (hoverEdgeId.value === id) hoverEdgeId.value = '';
@@ -685,9 +789,10 @@ function onEdgeLeave(): void {
   }, 120);
 }
 
-/** 指针停在 × 上：保持显示 */
-function onDeleteHover(): void {
+/** 停在 × 上：清掉待隐定时器并钉住这一条，避免 pointerleave 把它清回去 */
+function onDeleteHover(id: string): void {
   clearHoverTimer();
+  hoverEdgeId.value = id;
 }
 
 function onDeleteClick(id: string): void {
@@ -1021,7 +1126,6 @@ type Intent = {
 interface LogRow {
   id: string;
   time: string;
-  blocked: boolean;
   label: string;
   tool: string;
   command: string;
@@ -1032,39 +1136,31 @@ interface LogRow {
 
 const pending = ref<Intent | null>(null);
 const confirmVisible = ref(false);
-let logSeq = 0;
 let edgeSeq = 0;
 
 /**
- * 日志是派生的：每条已放行的连线一行（可撤），加上 fetch 与被取消的拦截。
+ * 操作流：只记画布上执行过的操作（由 ops 派生，可 × 撤销）。
+ * 工作区的即时操作（暂存 / 抓取 / 检出 / 取消确认）不进这里——
+ * 它们的审计在状态页的「操作日志」（source: web）。
  * 删线 / 删节点后这几行会自动消失，不需要另外清理。
  */
-const logs = computed<LogRow[]>(() => {
-  const fromOps: LogRow[] = ops.value.map((op) => ({
-    id: op.id,
-    time: op.time ?? '',
-    blocked: false,
-    label: labelOfOp(op),
-    tool: op.tool ?? toolOfKind(op.kind),
-    command: op.command ?? '',
-    detail: '已放行（只改本页模拟状态）',
-    edgeId: op.id
-  }));
-  const side: LogRow[] = events.value.map((e) => ({
-    id: `ev${e.id}`,
-    time: e.time,
-    blocked: e.blocked,
-    label: e.label,
-    tool: e.tool,
-    command: e.command,
-    detail: e.detail
-  }));
-  // 时间倒序；同一秒内用 id 兜底
-  return [...fromOps, ...side].sort((a, b) => {
-    if (a.time !== b.time) return a.time < b.time ? 1 : -1;
-    return a.id < b.id ? 1 : -1;
-  });
-});
+const logs = computed<LogRow[]>(() =>
+  ops.value
+    .map((op) => ({
+      id: op.id,
+      time: op.time ?? '',
+      label: labelOfOp(op),
+      tool: op.tool ?? toolOfKind(op.kind),
+      command: op.command ?? '',
+      detail: '已执行',
+      edgeId: op.id
+    }))
+    // 时间倒序；同一秒内用 id 兜底
+    .sort((a, b) => {
+      if (a.time !== b.time) return a.time < b.time ? 1 : -1;
+      return a.id < b.id ? 1 : -1;
+    })
+);
 
 function labelOfOp(op: CanvasEdge): string {
   if (op.kind === 'cherry_pick') return `把 ${op.commit ?? ''} 拣选到 ${op.to}`;
@@ -1135,44 +1231,22 @@ async function onConfirm(): Promise<void> {
       command: intent.command,
       ...intent.op
     });
-    ElMessage.success('演示已放行，真实仓库未受影响');
     return;
   }
-  // 不产生连线的操作（暂存 / fetch）：先落副作用，再记日志
+  // 工作区的即时操作（暂存 / fetch）：只落副作用，不进画布操作流
   await intent.effect?.();
-  events.value.unshift({
-    id: ++logSeq,
-    time: now(),
-    blocked: false,
-    label: intent.label,
-    tool: intent.tool,
-    command: intent.command,
-    detail: intent.tool === 'git_fetch' ? '已放行（页内更新了远程分支数据）' : '已放行（只改本页模拟状态）'
-  });
-  ElMessage.success('演示已放行，真实仓库未受影响');
 }
 
 function onCancel(): void {
-  const intent = pending.value;
+  // 取消就什么都不做，也不记录：操作流只记画布上执行过的操作
   confirmVisible.value = false;
   pending.value = null;
-  if (!intent) return;
-  events.value.unshift({
-    id: ++logSeq,
-    time: now(),
-    blocked: true,
-    label: intent.label,
-    tool: intent.tool,
-    command: intent.command,
-    detail: '已拦截（没有任何改动）'
-  });
 }
 
 function clearBoard(): void {
   nodes.value = [];
   ops.value = [];
   queue.value = [];
-  events.value = [];
   selected.value = '';
   blockedId.value = '';
   skippedIds.value = [];
@@ -1333,8 +1407,28 @@ function filesToDrag(path: string, staged: boolean): { paths: string[]; staged: 
 
 /* ---------------- 待执行队列 ---------------- */
 
+/**
+ * 两步操作是否等价。拣选按提交判，其余按分支与类型判。
+ * 同一个提交可以拣到不同目标分支（允许），但同一目标只该有一条。
+ */
+function sameOp(
+  a: { from: string; to: string; kind: EdgeKind; commit?: string },
+  b: { from: string; to: string; kind: EdgeKind; commit?: string }
+): boolean {
+  return a.from === b.from && a.to === b.to && a.kind === b.kind && (a.commit ?? '') === (b.commit ?? '');
+}
+
 /** 画布连线只入队：不弹确认、不当场生效 */
 function enqueue(draft: EdgeDraft): void {
+  // 同一个提交对同一目标只排一次；同一对分支的同种操作也只排一次
+  if (queue.value.some((q) => sameOp(q, draft))) {
+    ElMessage.info('这一步已经在操作流里了');
+    return;
+  }
+  if (ops.value.some((o) => sameOp(o, draft))) {
+    ElMessage.info('这一步已经执行过了');
+    return;
+  }
   const steps = stepsForQueued(draft);
   const primary = steps[steps.length - 1];
   queue.value.push({
@@ -2055,26 +2149,98 @@ interface EdgeView {
   labelAt: { x: number; y: number };
 }
 
-/** 同一对卡片之间的多条线，依次错开避免完全重叠 */
-function pairOffset(edge: CanvasEdge, index: number): number {
-  const same = edges.value
-    .slice(0, index)
-    .filter((e) => e.from === edge.from && e.to === edge.to && e.kind === edge.kind);
-  return same.length * 16;
+/**
+ * 起点：与终点用同一套槽位规则——从卡片纵向中心对称排开。
+ *
+ * 不再「贴提交行」：那会让同一张卡发出的线一部分贴在行上、一部分居中均分，
+ * 两侧间距对不上。哪条提交靠线上的标签识别。
+ */
+function sourceY(a: CanvasNode, from: string, slot: { k: number; total: number }): number {
+  return slotY(a.y, nodeHeight(from), slot.k, slot.total);
+}
+
+/**
+ * 一组线在卡片高度内的第 k 个落点。
+ *
+ * 以卡片中线为中心上下展开；间距夹在 [12, 26]：
+ * 空间够就撑开（26px，标签不互相压），不够才收窄（12px，保证可分辨）。
+ */
+function slotY(nodeY: number, h: number, k: number, total: number): number {
+  const center = nodeY + h / 2;
+  if (total <= 1) return center;
+  const usable = Math.max(0, h - 40);
+  const step = Math.min(26, Math.max(12, usable / (total - 1)));
+  return center + (k - (total - 1) / 2) * step;
+}
+
+/** 端点夹在卡片边界内 */
+function clampY(y: number, nodeY: number, h: number): number {
+  return Math.min(Math.max(y, nodeY + 6), nodeY + h - 6);
+}
+
+/**
+ * 组内排序键：有提交的按提交在源分支列表里的位置，其余按加入顺序。
+ * 两端必须用同一个顺序，否则必然交叉。
+ */
+function orderKey(e: CanvasEdge): number {
+  if (e.commit) {
+    const i = commitsOf(e.from).findIndex((c) => c.sha === e.commit);
+    if (i >= 0) return i;
+  }
+  return 10000 + (Number(String(e.id).replace(/\D/g, '')) || 0);
+}
+
+/** 终点分槽：进入同一张卡的所有线一起均分（与起点按源卡对称） */
+function targetGroupOf(e: CanvasEdge): string {
+  return `dst:${e.to}`;
+}
+
+/**
+ * 起点分槽用的分组：同一个源卡发出的线放在一起均分。
+ *
+ * 必须和终点用同一个组大小（同一张卡发出的线数相同），
+ * 两侧的槽位序号才能一一对应、位置镜像。
+ */
+function sourceGroupOf(e: CanvasEdge): string {
+  return `src:${e.from}`;
+}
+
+/** 给一组线按 orderKey 排序后分配槽位 */
+function buildSlots(list: CanvasEdge[], keyOf: (e: CanvasEdge) => string): Map<string, { k: number; total: number }> {
+  const groups = new Map<string, CanvasEdge[]>();
+  for (const e of list) {
+    const g = keyOf(e);
+    const arr = groups.get(g) ?? [];
+    arr.push(e);
+    groups.set(g, arr);
+  }
+  const out = new Map<string, { k: number; total: number }>();
+  for (const arr of groups.values()) {
+    arr.sort((x, y) => orderKey(x) - orderKey(y));
+    arr.forEach((e, k) => out.set(e.id, { k, total: arr.length }));
+  }
+  return out;
 }
 
 const edgeViews = computed<EdgeView[]>(() => {
   const out: EdgeView[] = [];
-  edges.value.forEach((e, i) => {
+  const list = edges.value;
+  // 起点与终点各用一套分组：起点看源卡，终点看目标对
+  const slotForSource = buildSlots(list, sourceGroupOf);
+  const slotForTarget = buildSlots(list, targetGroupOf);
+
+  list.forEach((e) => {
     const a = nodeOf(e.from);
     const b = nodeOf(e.to);
     if (!a || !b) return;
-    const o = pairOffset(e, i);
+    const sSlot = slotForSource.get(e.id) ?? { k: 0, total: 1 };
+    const tSlot = slotForTarget.get(e.id) ?? { k: 0, total: 1 };
+
     const ha = nodeHeight(e.from);
     const hb = nodeHeight(e.to);
-    // 同一对卡片之间的多条线整体错开，两端一起偏移才不交叉
-    const ay = a.y + ha / 2 + o;
-    const by = b.y + hb / 2 + o;
+    // 起点：按源卡均分；终点：按目标对均分。两侧同序 → 位置镜像
+    const ay = clampY(sourceY(a, e.from, sSlot), a.y, ha);
+    const by = clampY(slotY(b.y, hb, tSlot.k, tSlot.total), b.y, hb);
     const aCenter = a.x + NODE_W / 2;
     const bCenter = b.x + NODE_W / 2;
     const rightward = bCenter >= aCenter;
@@ -2127,6 +2293,8 @@ function syncStageSize(): void {
   if (!el) return;
   stageW.value = el.clientWidth;
   stageH.value = el.clientHeight;
+  // 卡片高度可能随内容/换行变化，先重测一遍再夹取位置
+  for (const key of measuredEls.keys()) measureNode(key);
   for (const n of nodes.value) {
     n.x = clamp(n.x, 0, stageW.value - NODE_W);
     n.y = clamp(n.y, 0, stageH.value - nodeHeight(n.key));
@@ -2447,7 +2615,7 @@ onBeforeUnmount(() => {
                 class="edge-label edge-del"
                 :style="{ left: e.mx + 'px', top: e.my + 'px' }"
                 title="撤掉这一步，目标卡片的提交与右侧记录一起回退"
-                @pointerenter="onDeleteHover"
+                @pointerenter="onDeleteHover(e.id)"
                 @click.stop="onDeleteClick(e.id)"
               >
                 ×
@@ -2472,6 +2640,7 @@ onBeforeUnmount(() => {
               }"
               :style="{ left: n.x + 'px', top: n.y + 'px' }"
               :data-node-key="n.key"
+              :ref="(el) => setNodeEl(n.key, el)"
               @click.stop="onNodeClick(n.key)"
             >
               <header class="node-head" @pointerdown="beginNodeDrag($event, n)">
@@ -2499,6 +2668,23 @@ onBeforeUnmount(() => {
                   <code class="c-sha">{{ c.sha }}</code>
                   <span class="c-sub">{{ c.subject }}</span>
                 </div>
+                <!-- 更早的提交：展开后才拖得到，拣选常常要往前翻 -->
+                <button
+                  v-if="!historyExhausted(n.key)"
+                  class="commit-more"
+                  :disabled="expandingKey === n.key"
+                  @pointerdown.stop
+                  @click.stop="expandCommits(n.key)"
+                >
+                  {{
+                    expandingKey === n.key
+                      ? '读取中…'
+                      : remainingCommits(n.key) === null
+                        ? '展开更多提交'
+                        : `展开更多（还有 ${remainingCommits(n.key)} 条）`
+                  }}
+                </button>
+                <span v-else class="commit-end">已到分支起点</span>
               </div>
               <span
                 class="port"
@@ -2590,7 +2776,8 @@ onBeforeUnmount(() => {
             </div>
 
             <p class="scope-note">
-              画布只做跨分支关系：合并 / 推送 / 拉取 / 拣选。检出、删除、标签等分支级操作在左栏右键里。
+              这里只记录画布上执行过的操作。画布只做跨分支关系：合并 / 推送 / 拉取 /
+              拣选；工作区的暂存、抓取，以及检出、删除、标签等分支级操作不在这里。
             </p>
 
             <!-- 队列构成统计；队列空时整块隐藏 -->
@@ -2600,7 +2787,7 @@ onBeforeUnmount(() => {
             </div>
 
             <div class="log-list">
-              <div v-for="l in logs" :key="l.id" class="log-row" :class="{ blocked: l.blocked }">
+              <div v-for="l in logs" :key="l.id" class="log-row">
                 <span class="l-time mono">{{ l.time }}</span>
                 <span class="l-body">
                   <span class="l-label">{{ l.label }}</span>
@@ -2979,6 +3166,9 @@ onBeforeUnmount(() => {
 }
 .edge-label {
   position: absolute;
+  /* 压在卡片之上：两者都是 absolute 且卡片在 DOM 里更靠后，
+     不设层级的话点击会被卡片抢走，× 就点不动 */
+  z-index: 3;
   /* 水平靠 translateX 居中（宽度随文字变）；垂直用固定行高的负 margin，
      避免 translateY(-50%) 在 16.5 这类半像素行高上取整后偏位 */
   transform: translateX(-50%);
@@ -2998,6 +3188,7 @@ onBeforeUnmount(() => {
  * 只把尺寸收紧成一个圆，免得换成按钮后位置跳一下。
  */
 .edge-del {
+  z-index: 4;
   width: 18px;
   height: 18px;
   margin-top: -9px;
@@ -3225,6 +3416,39 @@ onBeforeUnmount(() => {
 }
 .node-commits {
   padding: 0 0 7px;
+  /* 展开后只在这里滚：卡片高度封顶，不会把画布撑满把别的卡挤走 */
+  max-height: var(--commit-list-max, 264px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+/* 「展开更多」：卡片底部的提交分页入口 */
+.commit-more {
+  display: block;
+  width: calc(100% - 12px);
+  margin: 3px 6px 0;
+  padding: 2px 0;
+  border: 1px dashed var(--gc-line);
+  border-radius: 4px;
+  background: transparent;
+  color: var(--gc-text-3);
+  font: inherit;
+  font-size: var(--gc-fs-micro);
+  cursor: pointer;
+}
+.commit-more:hover:not(:disabled) {
+  border-color: var(--gc-accent-weak-strong);
+  color: var(--gc-accent-text);
+}
+.commit-more:disabled {
+  cursor: default;
+  opacity: 0.6;
+}
+.commit-end {
+  display: block;
+  margin: 3px 6px 0;
+  font-size: var(--gc-fs-micro);
+  color: var(--gc-text-3);
+  text-align: center;
 }
 .commit-row {
   display: flex;
@@ -3779,9 +4003,6 @@ onBeforeUnmount(() => {
   display: flex;
   flex-direction: column;
   gap: 1px;
-}
-.log-row.blocked {
-  background: var(--gc-red-weak);
 }
 .l-time {
   font-size: var(--gc-fs-micro);
