@@ -9,7 +9,7 @@
  * 结构按真实实现预留：意图 = 工具名 + 参数 + 将执行的命令，确认后换成真实 executeTool。
  */
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
-import { ElMessage } from 'element-plus';
+import { ElMessage, ElMessageBox } from 'element-plus';
 import GcIcon from '@/components/GcIcon.vue';
 import ConfirmDialog from '@/components/ConfirmDialog.vue';
 import * as api from '@/api/client';
@@ -56,6 +56,16 @@ interface CanvasNode {
 
 type EdgeKind = 'merge' | 'push' | 'pull' | 'cherry_pick';
 
+/**
+ * 队列里的一步。真实工具都作用于「当前分支」，
+ * 所以跨分支操作要拆成「先检出到目标，再执行」两步。
+ */
+interface QueuedStep {
+  tool: string;
+  params: Record<string, unknown>;
+  command: string;
+}
+
 /** 一次已放行的连线操作：画布上唯一的操作事实来源 */
 interface CanvasEdge {
   id: string;
@@ -65,6 +75,8 @@ interface CanvasEdge {
   label: string;
   /** 仅拣选：源提交 */
   commit?: string;
+  /** 执行步骤（队列里用；已执行的 op 也留着备查） */
+  steps?: QueuedStep[];
   /** 冗余存一份，删线后日志能独立渲染 */
   tool?: string;
   command?: string;
@@ -112,6 +124,8 @@ const runningId = ref('');
 const blockedId = ref('');
 /** 已执行但失败、标为未执行的条目 id（批量停下后剩余的） */
 const skippedIds = ref<string[]>([]);
+/** 由人工解决后跳过的条目 id（用于队列行显示「已解决」） */
+const solvedIds = ref<string[]>([]);
 /** fetch 与「被取消的拦截」：不参与重放，只进日志 */
 interface SideEvent {
   id: number;
@@ -160,7 +174,6 @@ const files = ref<SimFile[]>([]);
 const selected = ref('');
 const dragging = ref<Payload | null>(null);
 const over = ref('');
-const fromRepo = ref(false);
 const loading = ref(false);
 
 /** 工作区状态：决定要不要显示冲突横幅 */
@@ -384,7 +397,6 @@ function seedSample(): void {
   ];
   remotes.value = [{ name: 'origin', fetchUrl: 'git@example.com:acme/demo.git', pushUrl: null }];
   fetchRemote.value = 'origin';
-  fromRepo.value = false;
   loadBoard();
 }
 
@@ -454,7 +466,6 @@ async function loadFromRepo(): Promise<void> {
     remotes.value = snap.remotes;
     fetchRemote.value = snap.remotes[0]?.name ?? '';
     operation.value = snap.operation;
-    fromRepo.value = true;
     loadBoard();
   } catch {
     seedSample();
@@ -542,6 +553,25 @@ function saveBoard(): void {
 }
 
 watch([nodes, ops, events], saveBoard, { deep: true });
+
+/**
+ * 待执行队列不落盘（见方案 11.2）：刷新就丢。
+ * 所以队列非空时离开页面要提醒一次。
+ */
+function onBeforeUnload(ev: BeforeUnloadEvent): void {
+  if (!queue.value.length) return;
+  ev.preventDefault();
+  ev.returnValue = '';
+}
+
+watch(
+  () => queue.value.length,
+  (n) => {
+    if (n > 0) window.addEventListener('beforeunload', onBeforeUnload);
+    else window.removeEventListener('beforeunload', onBeforeUnload);
+  },
+  { immediate: true }
+);
 
 /* ---------------- 卡片 ---------------- */
 
@@ -771,10 +801,7 @@ function onNodeClick(key: string): void {
     if (canLink(l, key)) {
       const draft = queuedFor(l, key);
       cancelPin();
-      if (draft) {
-        const m = metaOfQueued(draft);
-        enqueue(draft, m.tool, m.command);
-      }
+      if (draft) enqueue(draft);
       return;
     }
     ElMessage.warning(pickHint(key));
@@ -868,10 +895,7 @@ function endLink(ev: PointerEvent): void {
   if (nodeHit && canLink(l, nodeHit)) {
     link.value = null;
     const draft = queuedFor(l, nodeHit);
-    if (draft) {
-      const m = metaOfQueued(draft);
-      enqueue(draft, m.tool, m.command);
-    }
+    if (draft) enqueue(draft);
     return;
   }
 
@@ -909,25 +933,76 @@ function queuedFor(l: { from: string; commit?: string }, target: string): EdgeDr
   return { from: from.name, to: to.name, kind: 'merge', label: '合并' };
 }
 
-/** 队列项要带的工具名与命令文案（与真实工具一致） */
-function metaOfQueued(d: EdgeDraft): { tool: string; command: string } {
-  if (d.kind === 'cherry_pick') {
-    return {
-      tool: 'git_cherry_pick',
-      command: `git switch ${d.to} && git cherry-pick ${d.commit}`
-    };
-  }
+/**
+ * 队列项要执行的步骤。
+ *
+ * 真实工具都作用于「当前分支」，所以落点不是 HEAD 时要先检出。
+ * 检出与操作分成两步，总确认里能看到实际跑几步。
+ */
+function stepsForQueued(d: EdgeDraft): QueuedStep[] {
+  const steps: QueuedStep[] = [];
+  const toIsHead = metaOf(d.to)?.isCurrent ?? false;
+
+  /** 需要落到 to 分支上执行时，先补一步检出 */
+  const ensureOn = (): void => {
+    if (toIsHead) return;
+    steps.push({
+      tool: 'git_checkout',
+      params: { branch: d.to },
+      command: `git switch ${d.to}`
+    });
+  };
+
   if (d.kind === 'push') {
+    // 推送不切分支：git_push 取 branch 参数
     const remote = d.to.split('/')[0] ?? 'origin';
     const rb = d.to.split('/').slice(1).join('/');
-    return { tool: 'git_push', command: `git push ${remote} ${d.from}:${rb}` };
+    steps.push({
+      tool: 'git_push',
+      params: { remote, branch: d.from },
+      command: `git push ${remote} ${d.from}:${rb}`
+    });
+    return steps;
   }
+
+  const remote = d.from.split('/')[0] ?? 'origin';
+  const rb = d.from.split('/').slice(1).join('/');
+
+  if (d.kind === 'cherry_pick') {
+    ensureOn();
+    steps.push({
+      tool: 'git_cherry_pick',
+      params: { commit: d.commit },
+      command: `git cherry-pick ${d.commit}`
+    });
+    return steps;
+  }
+
   if (d.kind === 'pull') {
-    const remote = d.from.split('/')[0] ?? 'origin';
-    const rb = d.from.split('/').slice(1).join('/');
-    return { tool: 'git_pull', command: `git switch ${d.to} && git pull ${remote} ${rb}` };
+    ensureOn();
+    steps.push({
+      tool: 'git_pull',
+      params: { remote, branch: rb },
+      command: `git pull ${remote} ${rb}`
+    });
+    return steps;
   }
-  return { tool: 'git_merge', command: `git switch ${d.to} && git merge ${d.from}` };
+
+  ensureOn();
+  steps.push({
+    tool: 'git_merge',
+    params: { branch: d.from },
+    command: `git merge ${d.from}`
+  });
+  return steps;
+}
+
+/** 队列项的主工具（用于日志展示） */
+function primaryTool(d: EdgeDraft): string {
+  if (d.kind === 'cherry_pick') return 'git_cherry_pick';
+  if (d.kind === 'push') return 'git_push';
+  if (d.kind === 'pull') return 'git_pull';
+  return 'git_merge';
 }
 
 /* ---------------- 拦截与操作记录 ---------------- */
@@ -1017,29 +1092,25 @@ const preview = computed<WritePreview | null>(() =>
 );
 
 /**
- * 确认框的补充说明。整页仍是演示沙盘，确认后只改页内数据。
+ * 确认框的补充说明：这里走的是即时执行（左栏右键 / 文件换区），
+ * 真会改仓库，所以不再写「只模拟」。
  */
 const confirmNote = computed(() => {
   const p = pending.value;
   if (!p) return '';
   if (p.tool === 'git_fetch') {
-    return `演示拦截：确认后在页内模拟「${p.label}」，远程分支会多一条新提交；不动仓库。`;
+    return `抓取会真的执行，完成后重读远程分支数据；不动工作区。`;
   }
-  return `演示拦截：确认后只在网页里模拟「${p.label}」，不会真的执行。`;
+  return `确认后会真的执行「${p.label}」，不是预览。`;
 });
 
 /**
- * 画布 Tab 的覆盖提示：只统计连线能表达的四类关系。
- * fetch 是工具条的一元操作、add/unstage 是文件换区，都不属于画布语义，不列在这里。
+ * 队列构成统计：这批要干什么。队列空时整块隐藏（见模板 v-if）。
  */
-const covered = computed(() => {
-  const seen = new Set(logs.value.filter((l) => !l.blocked).map((l) => l.tool));
-  return [
-    { tool: 'git_merge', label: '合并' },
-    { tool: 'git_push', label: '推送' },
-    { tool: 'git_pull', label: '拉取' },
-    { tool: 'git_cherry_pick', label: '拣选' }
-  ].map((o) => ({ ...o, touched: seen.has(o.tool) }));
+const queueSummary = computed(() => {
+  const counts = new Map<string, number>();
+  for (const q of queue.value) counts.set(q.label, (counts.get(q.label) ?? 0) + 1);
+  return [...counts].map(([label, n]) => ({ label, n }));
 });
 
 function now(): string {
@@ -1263,18 +1334,20 @@ function filesToDrag(path: string, staged: boolean): { paths: string[]; staged: 
 /* ---------------- 待执行队列 ---------------- */
 
 /** 画布连线只入队：不弹确认、不当场生效 */
-function enqueue(draft: EdgeDraft, tool: string, command: string): void {
+function enqueue(draft: EdgeDraft): void {
+  const steps = stepsForQueued(draft);
+  const primary = steps[steps.length - 1];
   queue.value.push({
     id: `q${++edgeSeq}`,
-    tool,
-    command,
+    tool: primaryTool(draft),
+    command: primary?.command ?? '',
+    steps,
     ...draft
   });
   blockedId.value = '';
   skippedIds.value = [];
-  // 队列在画布模式才看得到，入队后自动切过去
-  mode.value = 'canvas';
-  ElMessage.success(`已加入操作流（第 ${queue.value.length} 条），点「执行全部」才会生效`);
+  const count = steps.length > 1 ? `（${steps.length} 步）` : '';
+  ElMessage.success(`已加入操作流${count}，点「执行全部」才会生效`);
 }
 
 function removeQueued(id: string): void {
@@ -1308,9 +1381,91 @@ function finishQueued(op: CanvasEdge): void {
 }
 
 /**
+ * 执行完一批后重读仓库：真执行已经改了仓库，
+ * 页面上的 base 要以真实状态为准，不能再靠模拟重放。
+ */
+async function refreshAfterRun(): Promise<void> {
+  const id = repos.currentId;
+  if (id === null) return;
+  try {
+    const snap = await readSnapshot(id);
+    meta.value = snap.meta;
+    base.value = snap.base;
+    files.value = snap.files;
+    remotes.value = snap.remotes;
+    operation.value = snap.operation;
+    // 真执行过的操作已经进了仓库的历史，画布上的模拟记录清掉，避免重复叠加
+    ops.value = [];
+    const names = new Set(snap.meta.map((m) => m.name));
+    nodes.value = nodes.value.filter((n) => names.has(n.key));
+    queue.value = queue.value.filter((q) => names.has(q.from) && names.has(q.to));
+  } catch {
+    /* 刷新失败不影响已执行的结果 */
+  }
+}
+
+/** 冲突停下后，人工去编辑器解决，回来点这里：先只读预演，再决定跳过还是重跑 */
+async function resumeQueue(): Promise<void> {
+  const op = queue.value.find((q) => q.id === blockedId.value);
+  if (!op) {
+    await runQueue();
+    return;
+  }
+  const id = repos.currentId;
+  if (id === null) return;
+  runningId.value = op.id;
+  await nextTick();
+  try {
+    const verdict = await checkResolved(op);
+    runningId.value = '';
+    if (verdict === 'resolved') {
+      // 人工已经把它合上了：不重跑，直接记成已解决
+      solvedIds.value = [...solvedIds.value, op.id];
+      finishQueued(op);
+      blockedId.value = '';
+      skippedIds.value = [];
+      ElMessage.success('这一步已由人工解决，跳过继续');
+      await refreshAfterRun();
+      await runQueue();
+      return;
+    }
+    if (verdict === 'conflicts') {
+      ElMessage.warning('还在冲突中，请先解决再点继续');
+      return;
+    }
+    // 判定不了（非合并类）或已是干净状态：直接重跑这条
+    await runQueue();
+  } catch {
+    runningId.value = '';
+    ElMessage.warning('预演失败，未继续');
+  }
+}
+
+/**
+ * 判断冲突那一步是否已被人工解决。
+ * 合并/拉取用只读预演；其他类型无法预演，返回 unknown。
+ */
+async function checkResolved(op: CanvasEdge): Promise<'resolved' | 'conflicts' | 'unknown'> {
+  const id = repos.currentId;
+  if (id === null) return 'unknown';
+  if (op.kind !== 'merge' && op.kind !== 'pull') return 'unknown';
+  if (metaOf(op.to)?.remote) return 'unknown';
+  try {
+    const res = await api.mergeRehearse(id, { into: op.to, from: op.from, fetch: false });
+    // 人工解决后，from 已经在 into 的历史里：alreadyUpToDate，或预演已是干净的
+    if (res.alreadyUpToDate || res.situation === 'already_merged') return 'resolved';
+    if (res.outcome === 'clean' && res.conflictFiles.length === 0) return 'resolved';
+    if (res.outcome === 'conflicts') return 'conflicts';
+    return 'unknown';
+  } catch {
+    return 'unknown';
+  }
+}
+
+/**
  * 逐条执行队列。
  *
- * 冲突处理（按需求）：遇冲突立即停，前面已成功的保留，
+ * 冲突处理：遇冲突立即停，前面已成功的保留，
  * 剩余标「未执行」不清空，等人工在工作区解决后点「继续执行」。
  * 不自动跳过、不自动中止。
  */
@@ -1320,9 +1475,11 @@ async function runQueue(): Promise<void> {
     ElMessage.warning('操作流是空的');
     return;
   }
+  // 第一次点（没有卡住的）先总确认；冲突后续跑不再问
+  if (!blockedId.value && !(await confirmQueueOnce())) return;
+
   const snapshot = [...queue.value];
   for (const op of snapshot) {
-    // 已经不在队列里（被手动移出）就跳过
     if (!queue.value.some((q) => q.id === op.id)) continue;
     runningId.value = op.id;
     await nextTick();
@@ -1330,34 +1487,100 @@ async function runQueue(): Promise<void> {
     runningId.value = '';
     if (result === 'conflict') {
       blockedId.value = op.id;
-      // 后面没跑的都记成「未执行」
       const idx = queue.value.findIndex((q) => q.id === op.id);
       skippedIds.value = queue.value.slice(idx + 1).map((q) => q.id);
       ElMessage.warning('这一步有冲突，已停下。解决后点「继续执行」');
+      return;
+    }
+    if (result === 'failed') {
+      // 失败与冲突不同：不标冲突、不清后续，只停留在这条让人处理
+      blockedId.value = '';
+      ElMessage.error('执行失败，已停下；请查看上方错误后重试');
       return;
     }
     finishQueued(op);
   }
   blockedId.value = '';
   skippedIds.value = [];
+  await refreshAfterRun();
   ElMessage.success('操作流已全部执行');
 }
 
+/** 总确认：把队列里所有步骤一次列出来，确认后才开跑 */
+async function confirmQueueOnce(): Promise<boolean> {
+  const lines: string[] = [];
+  let n = 0;
+  for (const [i, op] of queue.value.entries()) {
+    lines.push(`${i + 1}. ${op.label}  ${op.from} → ${op.to}`);
+    const steps = op.steps ?? [];
+    for (const st of steps) {
+      n += 1;
+      lines.push(`   ${String(n).padStart(2, '0')}. ${st.command}`);
+    }
+  }
+  try {
+    await ElMessageBox.confirm(`${n} 个步骤：\n\n${lines.join('\n')}`, `确认执行 ${queue.value.length} 条操作`, {
+      confirmButtonText: '确认执行',
+      cancelButtonText: '取消',
+      type: 'warning',
+      closeOnClickModal: false,
+      customStyle: { whiteSpace: 'pre-wrap', maxWidth: '560px' }
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /**
- * 执行一条。冲突用「同一对分支重复合并」这类确定性条件模拟，便于反复验。
- * 注意：这里**只判定**，真正生效由 finishQueued 把它压进 ops，
- * 卡片数据由 base + ops 重放算出，不要在这里写 base（会重复应用）。
- * 接真实现时这里换成 runTool 并读它的冲突返回。
+ * 执行一条：逐步调 runTool。
+ * 任一步冲突 → 整条标冲突并停；任一步失败 → 报错并停。
  */
-async function executeOne(op: CanvasEdge): Promise<'ok' | 'conflict'> {
-  if (isConflict(op)) return 'conflict';
+async function executeOne(op: CanvasEdge): Promise<'ok' | 'conflict' | 'failed'> {
+  const id = repos.currentId;
+  if (id === null) {
+    ElMessage.warning('没有打开仓库');
+    return 'failed';
+  }
+  const steps = op.steps?.length ? op.steps : fallbackSteps(op);
+  for (const st of steps) {
+    try {
+      const dry = await api.runTool(id, st.tool, { ...st.params, dryRun: true });
+      if (!dry.success) {
+        ElMessage.error(`${st.command}：${dry.error?.message ?? '预览失败'}`);
+        return 'failed';
+      }
+      const res = await api.runTool(id, st.tool, st.params);
+      if (!res.success) {
+        if (isConflictError(res.error)) return 'conflict';
+        ElMessage.error(`${st.command}：${res.error?.message ?? '执行失败'}`);
+        return 'failed';
+      }
+    } catch (err) {
+      ElMessage.error(`${st.command}：${err instanceof Error ? err.message : String(err)}`);
+      return 'failed';
+    }
+  }
   return 'ok';
 }
 
-/** 演示用冲突判定：同一对分支重复合并第二次即视为冲突 */
-function isConflict(op: CanvasEdge): boolean {
-  if (op.kind !== 'merge' && op.kind !== 'pull') return false;
-  return ops.value.some((o) => o.kind === op.kind && o.from === op.from && o.to === op.to);
+/** 老数据（没有 steps 的）兜底：按 kind 现算一遍 */
+function fallbackSteps(op: CanvasEdge): QueuedStep[] {
+  return stepsForQueued({
+    from: op.from,
+    to: op.to,
+    kind: op.kind,
+    label: op.label,
+    commit: op.commit
+  });
+}
+
+/** 真冲突：Git 的合并/拣选/拉取冲突类错误码 */
+function isConflictError(err: { code?: string; message?: string } | undefined): boolean {
+  if (!err) return false;
+  const code = err.code ?? '';
+  if (/CONFLICT/i.test(code)) return true;
+  return /conflict|CONFLICT/i.test(err.message ?? '');
 }
 
 /* ---------------- 意图构造（工具名与真实实现一致） ---------------- */
@@ -1940,12 +2163,9 @@ onBeforeUnmount(() => {
       <div class="who">
         <GcIcon name="repo" :size="14" />
         <span class="mono">{{ repos.current?.path || '未打开仓库' }}</span>
-        <span class="chip">{{ fromRepo ? '真实仓库只读' : '示例数据' }}</span>
         <span v-if="loading" class="chip dim">读取中…</span>
       </div>
       <div class="bar-right">
-        <span class="gate-tag"><GcIcon name="shield" :size="12" />拦截模式</span>
-        <span class="gate-sub">操作先拦截，放行也只改本页</span>
         <el-button size="small" @click="loadFromRepo">
           <GcIcon name="refresh" :size="12" /><span class="btn-txt">重新读取</span>
         </el-button>
@@ -2332,10 +2552,14 @@ onBeforeUnmount(() => {
                     <b>{{ q.label }}</b>
                     <span class="mono">{{ q.from }} → {{ q.to }}</span>
                   </span>
-                  <span class="q-cmd mono">{{ q.command }}</span>
+                  <span v-for="(st, si) in q.steps ?? []" :key="si" class="q-cmd mono">
+                    {{ si + 1 }}. {{ st.command }}
+                  </span>
+                  <span v-if="!q.steps?.length" class="q-cmd mono">{{ q.command }}</span>
                   <span v-if="blockedId === q.id" class="q-state danger">冲突，待人工解决</span>
                   <span v-else-if="runningId === q.id" class="q-state">执行中…</span>
                   <span v-else-if="skippedIds.includes(q.id)" class="q-state muted">未执行</span>
+                  <span v-else-if="solvedIds.includes(q.id)" class="q-state ok">已解决（人工）</span>
                 </span>
                 <span class="q-actions">
                   <button title="上移" @click.stop="moveQueued(q.id, -1)">↑</button>
@@ -2348,10 +2572,10 @@ onBeforeUnmount(() => {
 
             <!-- 冲突停下：人工解决后从这里继续 -->
             <div v-if="blockedId" class="queue-conflict">
-              <b>第 {{ queue.findIndex((q) => q.id === blockedId) + 1 }} 步冲突，已停下。</b>
-              <span>在工作区解决冲突后点「继续执行」；也可以放弃剩余。</span>
+              <b>第 {{ queue.findIndex((q) => q.id === blockedId) + 1 }} 项冲突，已停下。</b>
+              <span>在编辑器解决后点「继续执行」：会先预演这一步，已合上就跳过，不重复合并。</span>
               <div class="queue-conflict-actions">
-                <el-button size="small" type="primary" @click="runQueue">继续执行</el-button>
+                <el-button size="small" type="primary" @click="resumeQueue">继续执行</el-button>
                 <el-button size="small" @click="clearQueue">放弃剩余</el-button>
               </div>
             </div>
@@ -2369,9 +2593,10 @@ onBeforeUnmount(() => {
               画布只做跨分支关系：合并 / 推送 / 拉取 / 拣选。检出、删除、标签等分支级操作在左栏右键里。
             </p>
 
-            <div class="covered" title="已执行过的画布操作（只读提示，不可点）">
-              <span class="covered-label">已执行</span>
-              <span v-for="c in covered" :key="c.tool" class="cov" :class="{ on: c.touched }">{{ c.label }}</span>
+            <!-- 队列构成统计；队列空时整块隐藏 -->
+            <div v-if="queueSummary.length" class="covered" title="这批要执行的操作构成">
+              <span class="covered-label">这批</span>
+              <span v-for="c in queueSummary" :key="c.label" class="cov on">{{ c.label }} {{ c.n }}</span>
             </div>
 
             <div class="log-list">
@@ -2406,10 +2631,9 @@ onBeforeUnmount(() => {
     <footer class="note-bar">
       <GcIcon name="shield" :size="12" />
       <span class="note-idle">
-        演示沙盘：所有 git 操作都被拦截，确认后只改这一页的模拟状态，不调用后端、不动真实仓库。
+        画布上的连线是待执行的脚本：点「执行全部」并确认后才会真的改动仓库；待执行队列不保存，离开页面会丢失。
       </span>
       <span class="spacer" />
-      <span class="note-demo">未连接执行层</span>
     </footer>
 
     <ConfirmDialog
@@ -2516,21 +2740,6 @@ onBeforeUnmount(() => {
 .chip.dim {
   color: var(--gc-text-3);
   background: var(--gc-line-weak);
-}
-.gate-tag {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  font-size: var(--gc-fs-meta);
-  color: var(--gc-amber);
-  background: var(--gc-amber-weak);
-  border: 1px solid var(--gc-amber-weak);
-  border-radius: 4px;
-  padding: 2px 8px;
-}
-.gate-sub {
-  font-size: var(--gc-fs-meta);
-  color: var(--gc-text-3);
 }
 .btn-txt {
   margin-left: 4px;
@@ -3238,6 +3447,9 @@ onBeforeUnmount(() => {
 .q-state.muted {
   color: var(--gc-text-3);
 }
+.q-state.ok {
+  color: var(--gc-green);
+}
 .q-actions {
   display: flex;
   gap: 1px;
@@ -3637,10 +3849,5 @@ onBeforeUnmount(() => {
 }
 .spacer {
   flex: 1;
-}
-.note-demo {
-  font-size: var(--gc-fs-meta);
-  color: var(--gc-amber);
-  flex: none;
 }
 </style>
