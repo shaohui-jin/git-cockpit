@@ -8,7 +8,8 @@
  * 不调用任何写接口，真实仓库不受影响。
  * 结构按真实实现预留：意图 = 工具名 + 参数 + 将执行的命令，确认后换成真实 executeTool。
  */
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { computed, h, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import type { VNode } from 'vue';
 import { ElMessage, ElMessageBox } from 'element-plus';
 import GcIcon from '@/components/GcIcon.vue';
 import ConfirmDialog from '@/components/ConfirmDialog.vue';
@@ -301,6 +302,11 @@ const catalogGroups = computed(() => {
   return groups;
 });
 
+/** 左栏真正列出的分支数。`origin` 这种不含 `/` 的远程 HEAD 短名不计入，搜索也不改变这个总数 */
+const catalogCount = computed(
+  () => branches.value.filter((b) => !b.remote || b.name.includes('/')).length
+);
+
 /* ---------------- 数据装载 ---------------- */
 
 let shaSeq = 0;
@@ -523,6 +529,9 @@ function loadBoard(): void {
     edgeSeq = ops.value.reduce((m, o) => Math.max(m, Number(String(o.id).replace(/\D/g, '')) || 0), 0);
   } catch {
     /* 解析失败就当空画布 */
+  } finally {
+    // 从会话恢复或重新读仓库都是新起点，不进撤销栈
+    sealHistory();
   }
 }
 
@@ -630,6 +639,24 @@ async function expandCommits(key: string): Promise<void> {
   }
 }
 
+/** 卡片离开画布后丢掉显示深度。完整历史仍留在 base 里，下次展开不用再请求 */
+function resetCommitDepth(key?: string): void {
+  if (!key) {
+    commitDepth.value = {};
+    return;
+  }
+  if (!(key in commitDepth.value)) return;
+  const next = { ...commitDepth.value };
+  delete next[key];
+  commitDepth.value = next;
+}
+
+/** 收起：回到默认条数。已拉过的历史还在，可以再展开 */
+function collapseCommits(key: string): void {
+  if (depthOf(key) <= COMMIT_PAGE) return;
+  commitDepth.value = { ...commitDepth.value, [key]: COMMIT_PAGE };
+}
+
 function nodeOf(key: string): CanvasNode | undefined {
   return nodes.value.find((n) => n.key === key);
 }
@@ -709,6 +736,7 @@ function addNodeAt(name: string, x: number, y: number): void {
   if (nodeKeys.value.has(name)) return;
   const b = branchOf(name);
   if (!b) return;
+  pushHistory();
   const h = HEAD_H + b.commits.length * COMMIT_H + PAD_B;
   nodes.value.push({
     key: name,
@@ -726,6 +754,8 @@ function ensureNode(name: string): void {
 
 /** 删卡片：连带删掉所有经过它的操作，目标卡片的提交由重放自动回退 */
 function removeNode(key: string): void {
+  pushHistory();
+  resetCommitDepth(key);
   ops.value = ops.value.filter((o) => o.from !== key && o.to !== key);
   if (selected.value === key) selected.value = '';
   // 悬停/待接状态里若指向这张卡也要收掉
@@ -748,6 +778,9 @@ function queuedCountOf(key: string): number {
 /** 撤掉一条线：已执行的回退历史，待执行的只是移出队列 */
 function removeEdge(id: string): void {
   const inQueue = queue.value.find((q) => q.id === id);
+  const executed = inQueue ? undefined : ops.value.find((o) => o.id === id);
+  if (!inQueue && !executed) return;
+  pushHistory();
   if (inQueue) {
     queue.value = queue.value.filter((q) => q.id !== id);
     blockedId.value = blockedId.value === id ? '' : blockedId.value;
@@ -756,8 +789,8 @@ function removeEdge(id: string): void {
     ElMessage.info(`已从操作流移出「${inQueue.label}」`);
     return;
   }
-  const op = ops.value.find((o) => o.id === id);
   ops.value = ops.value.filter((o) => o.id !== id);
+  const op = executed;
   if (hoverEdgeId.value === id) hoverEdgeId.value = '';
   if (op) ElMessage.info(`已撤掉「${op.label}」，目标卡片的提交和右侧记录一起回退`);
 }
@@ -806,6 +839,9 @@ interface NodeDrag {
   key: string;
   dx: number;
   dy: number;
+  /** 按下时的位置。松手且真的挪动了才记一步撤销 */
+  x0: number;
+  y0: number;
 }
 
 interface LinkDrag {
@@ -838,7 +874,7 @@ function stagePoint(clientX: number, clientY: number): { x: number; y: number } 
 function beginNodeDrag(ev: PointerEvent, n: CanvasNode): void {
   if (ev.button !== 0) return;
   const p = stagePoint(ev.clientX, ev.clientY);
-  nodeDrag.value = { key: n.key, dx: p.x - n.x, dy: p.y - n.y };
+  nodeDrag.value = { key: n.key, dx: p.x - n.x, dy: p.y - n.y, x0: n.x, y0: n.y };
   movingKey.value = n.key;
   window.addEventListener('pointermove', onNodeDragMove);
   window.addEventListener('pointerup', endNodeDrag, { once: true });
@@ -855,9 +891,20 @@ function onNodeDragMove(ev: PointerEvent): void {
 }
 
 function endNodeDrag(): void {
+  const drag = nodeDrag.value;
   nodeDrag.value = null;
   movingKey.value = '';
   window.removeEventListener('pointermove', onNodeDragMove);
+  if (!drag) return;
+  const n = nodeOf(drag.key);
+  if (!n || (n.x === drag.x0 && n.y === drag.y0)) return;
+  const snap = takeSnap();
+  const prev = snap.nodes.find((item) => item.key === drag.key);
+  if (prev) {
+    prev.x = drag.x0;
+    prev.y = drag.y0;
+  }
+  commitPast(snap);
 }
 
 /** 出线口：卡片右缘中点（不区分方向，边会自己挑侧） */
@@ -1138,6 +1185,109 @@ const pending = ref<Intent | null>(null);
 const confirmVisible = ref(false);
 let edgeSeq = 0;
 
+/* ---------------- 画布撤销 / 重做（只在内存，不落盘） ---------------- */
+
+interface CanvasSnap {
+  nodes: CanvasNode[];
+  queue: CanvasEdge[];
+  ops: CanvasEdge[];
+  edgeSeq: number;
+  blockedId: string;
+  skippedIds: string[];
+  solvedIds: string[];
+}
+
+const HISTORY_LIMIT = 50;
+const past: CanvasSnap[] = [];
+const future: CanvasSnap[] = [];
+let applyingHistory = false;
+
+function cloneEdge(edge: CanvasEdge): CanvasEdge {
+  return {
+    ...edge,
+    steps: edge.steps?.map((step) => ({ ...step, params: { ...step.params } }))
+  };
+}
+
+function takeSnap(): CanvasSnap {
+  return {
+    nodes: nodes.value.map((n) => ({ ...n })),
+    queue: queue.value.map(cloneEdge),
+    ops: ops.value.map(cloneEdge),
+    edgeSeq,
+    blockedId: blockedId.value,
+    skippedIds: [...skippedIds.value],
+    solvedIds: [...solvedIds.value]
+  };
+}
+
+function applySnap(snap: CanvasSnap): void {
+  applyingHistory = true;
+  nodes.value = snap.nodes.map((n) => ({ ...n }));
+  queue.value = snap.queue.map(cloneEdge);
+  ops.value = snap.ops.map(cloneEdge);
+  edgeSeq = snap.edgeSeq;
+  blockedId.value = snap.blockedId;
+  skippedIds.value = [...snap.skippedIds];
+  solvedIds.value = [...snap.solvedIds];
+  const keys = new Set(nodes.value.map((n) => n.key));
+  if (selected.value && !keys.has(selected.value)) selected.value = '';
+  if (link.value && !keys.has(link.value.from)) cancelPin();
+  applyingHistory = false;
+}
+
+function commitPast(snap: CanvasSnap): void {
+  if (applyingHistory) return;
+  past.push(snap);
+  if (past.length > HISTORY_LIMIT) past.shift();
+  future.length = 0;
+}
+
+/** 改画布之前调用：把当前状态压进撤销栈 */
+function pushHistory(): void {
+  commitPast(takeSnap());
+}
+
+/** 真执行已经改了仓库，旧的画布步骤不能再撤回去 */
+function sealHistory(): void {
+  past.length = 0;
+  future.length = 0;
+}
+
+function undoCanvas(): void {
+  const snap = past.pop();
+  if (!snap) return;
+  future.push(takeSnap());
+  applySnap(snap);
+}
+
+function redoCanvas(): void {
+  const snap = future.pop();
+  if (!snap) return;
+  past.push(takeSnap());
+  applySnap(snap);
+}
+
+function onCanvasKeydown(ev: KeyboardEvent): void {
+  if (mode.value !== 'canvas') return;
+  if (confirmVisible.value || askDialog.value.open) return;
+  const target = ev.target;
+  if (target instanceof HTMLElement) {
+    if (target.closest('input, textarea, select, [contenteditable="true"]')) return;
+    if (target.closest('.el-dialog, .el-message-box, .el-overlay')) return;
+  }
+  const metaKey = ev.ctrlKey || ev.metaKey;
+  if (!metaKey || ev.altKey) return;
+  const key = ev.key.toLowerCase();
+  if (key === 'z' && !ev.shiftKey) {
+    ev.preventDefault();
+    undoCanvas();
+  } else if (key === 'y' || (key === 'z' && ev.shiftKey)) {
+    ev.preventDefault();
+    redoCanvas();
+  }
+}
+
 /**
  * 操作流：只记画布上执行过的操作（由 ops 派生，可 × 撤销）。
  * 工作区的即时操作（暂存 / 抓取 / 检出 / 取消确认）不进这里——
@@ -1224,6 +1374,7 @@ async function onConfirm(): Promise<void> {
   pending.value = null;
   if (!intent) return;
   if (intent.op) {
+    pushHistory();
     ops.value.push({
       id: `e${++edgeSeq}`,
       time: now(),
@@ -1244,12 +1395,14 @@ function onCancel(): void {
 }
 
 function clearBoard(): void {
+  if (nodes.value.length || ops.value.length || queue.value.length) pushHistory();
   nodes.value = [];
   ops.value = [];
   queue.value = [];
   selected.value = '';
   blockedId.value = '';
   skippedIds.value = [];
+  resetCommitDepth();
   if (pendingLink()) cancelPin();
   try {
     sessionStorage.removeItem(storeKey());
@@ -1431,6 +1584,7 @@ function enqueue(draft: EdgeDraft): void {
   }
   const steps = stepsForQueued(draft);
   const primary = steps[steps.length - 1];
+  pushHistory();
   queue.value.push({
     id: `q${++edgeSeq}`,
     tool: primaryTool(draft),
@@ -1445,25 +1599,63 @@ function enqueue(draft: EdgeDraft): void {
 }
 
 function removeQueued(id: string): void {
+  if (!queue.value.some((q) => q.id === id)) return;
+  pushHistory();
   queue.value = queue.value.filter((q) => q.id !== id);
   if (blockedId.value === id) blockedId.value = '';
   skippedIds.value = skippedIds.value.filter((s) => s !== id);
 }
 
 function clearQueue(): void {
+  if (!queue.value.length) return;
+  pushHistory();
   queue.value = [];
   blockedId.value = '';
   skippedIds.value = [];
 }
 
-/** 队列里上移/下移一条 */
-function moveQueued(id: string, delta: -1 | 1): void {
-  const i = queue.value.findIndex((q) => q.id === id);
-  const j = i + delta;
-  if (i < 0 || j < 0 || j >= queue.value.length) return;
+const queueDragId = ref('');
+const queueDragOver = ref(-1);
+
+function onQueueDragStart(ev: DragEvent, id: string): void {
+  if (runningId.value) {
+    ev.preventDefault();
+    return;
+  }
+  if (!ev.dataTransfer) return;
+  ev.dataTransfer.effectAllowed = 'move';
+  ev.dataTransfer.setData('text/plain', id);
+  queueDragId.value = id;
+}
+
+function onQueueDragOver(ev: DragEvent, index: number): void {
+  if (!queueDragId.value || runningId.value) return;
+  ev.preventDefault();
+  if (ev.dataTransfer) ev.dataTransfer.dropEffect = 'move';
+  queueDragOver.value = index;
+}
+
+function onQueueDrop(index: number): void {
+  const from = queue.value.findIndex((q) => q.id === queueDragId.value);
+  queueDragId.value = '';
+  queueDragOver.value = -1;
+  if (from < 0) return;
+  reorderQueue(from, index);
+}
+
+function onQueueDragEnd(): void {
+  queueDragId.value = '';
+  queueDragOver.value = -1;
+}
+
+/** 把第 from 条拖到第 to 条的位置。进行中不改顺序 */
+function reorderQueue(from: number, to: number): void {
+  if (runningId.value) return;
+  if (from === to || from < 0 || to < 0 || from >= queue.value.length || to >= queue.value.length) return;
+  pushHistory();
   const next = [...queue.value];
-  const [item] = next.splice(i, 1);
-  next.splice(j, 0, item!);
+  const [item] = next.splice(from, 1);
+  next.splice(to, 0, item!);
   queue.value = next;
 }
 
@@ -1507,6 +1699,7 @@ async function resumeQueue(): Promise<void> {
   }
   const id = repos.currentId;
   if (id === null) return;
+  sealHistory();
   runningId.value = op.id;
   await nextTick();
   try {
@@ -1571,6 +1764,7 @@ async function runQueue(): Promise<void> {
   }
   // 第一次点（没有卡住的）先总确认；冲突后续跑不再问
   if (!blockedId.value && !(await confirmQueueOnce())) return;
+  sealHistory();
 
   const snapshot = [...queue.value];
   for (const op of snapshot) {
@@ -1600,25 +1794,15 @@ async function runQueue(): Promise<void> {
   ElMessage.success('操作流已全部执行');
 }
 
-/** 总确认：把队列里所有步骤一次列出来，确认后才开跑 */
+/** 总确认：把队列里所有步骤摊成一段脚本，确认后才开跑 */
 async function confirmQueueOnce(): Promise<boolean> {
-  const lines: string[] = [];
-  let n = 0;
-  for (const [i, op] of queue.value.entries()) {
-    lines.push(`${i + 1}. ${op.label}  ${op.from} → ${op.to}`);
-    const steps = op.steps ?? [];
-    for (const st of steps) {
-      n += 1;
-      lines.push(`   ${String(n).padStart(2, '0')}. ${st.command}`);
-    }
-  }
+  const total = queue.value.reduce((n, op) => n + stepsOfOp(op).length, 0);
   try {
-    await ElMessageBox.confirm(`${n} 个步骤：\n\n${lines.join('\n')}`, `确认执行 ${queue.value.length} 条操作`, {
+    await ElMessageBox.confirm(scriptBody(), `确认执行 ${queue.value.length} 条操作（${total} 步）`, {
       confirmButtonText: '确认执行',
       cancelButtonText: '取消',
-      type: 'warning',
       closeOnClickModal: false,
-      customStyle: { whiteSpace: 'pre-wrap', maxWidth: '560px' }
+      customClass: 'gc-script-box'
     });
     return true;
   } catch {
@@ -1636,7 +1820,7 @@ async function executeOne(op: CanvasEdge): Promise<'ok' | 'conflict' | 'failed'>
     ElMessage.warning('没有打开仓库');
     return 'failed';
   }
-  const steps = op.steps?.length ? op.steps : fallbackSteps(op);
+  const steps = stepsOfOp(op);
   for (const st of steps) {
     try {
       const dry = await api.runTool(id, st.tool, { ...st.params, dryRun: true });
@@ -1667,6 +1851,58 @@ function fallbackSteps(op: CanvasEdge): QueuedStep[] {
     label: op.label,
     commit: op.commit
   });
+}
+
+/** 队列项真正要跑的步骤：新数据直接读 steps，老数据按 kind 现算。执行与确认框共用这一份 */
+function stepsOfOp(op: CanvasEdge): QueuedStep[] {
+  return op.steps?.length ? op.steps : fallbackSteps(op);
+}
+
+/** 一个节点的注释：按 op.kind 写一条，名字直接取 op 上的字段，不解析命令 */
+function commentOfOp(op: CanvasEdge): string {
+  if (op.kind === 'cherry_pick') return `# 把 ${op.commit ?? ''} 拣选到 ${op.to}`;
+  if (op.kind === 'push') return `# 把 ${op.from} 推到 ${op.to}`;
+  if (op.kind === 'pull') return `# 从 ${op.from} 拉取到 ${op.to}`;
+  return `# 把 ${op.from} 合并进 ${op.to}`;
+}
+
+/** 一个节点的命令：逐字取每步的 st.command，用 && 串起来（前一步失败即停，与执行一致） */
+function commandOfOp(op: CanvasEdge): string {
+  return stepsOfOp(op)
+    .map((st) => st.command)
+    .join(' && ');
+}
+
+/** 一行命令着色：每个 git + 子命令各一色，&& 连接符单独一色 */
+function commandSpans(text: string): (VNode | string)[] {
+  const out: (VNode | string)[] = [];
+  const re = /(&&)|(\bgit\b)(\s+)([a-z-]+)/g;
+  let last = 0;
+  for (const m of text.matchAll(re)) {
+    const at = m.index ?? 0;
+    if (at > last) out.push(text.slice(last, at));
+    if (m[1]) {
+      out.push(h('span', { class: 'gc-sh-op' }, m[1]));
+    } else {
+      out.push(h('span', { class: 'gc-sh-git' }, m[2]));
+      out.push(m[3] ?? '');
+      out.push(h('span', { class: 'gc-sh-sub' }, m[4]));
+    }
+    last = at + m[0].length;
+  }
+  if (last < text.length) out.push(text.slice(last));
+  return out;
+}
+
+/** 弹窗正文：一个节点一段（注释 + 一行命令），可整段选中复制 */
+function scriptBody(): VNode {
+  const rows: (VNode | string)[] = [];
+  for (const [i, op] of queue.value.entries()) {
+    if (i > 0) rows.push(h('div', { class: 'gc-sh-gap' }));
+    rows.push(h('div', { class: 'gc-sh-line gc-sh-comment' }, commentOfOp(op)));
+    rows.push(h('div', { class: 'gc-sh-line' }, commandSpans(commandOfOp(op))));
+  }
+  return h('pre', { class: 'gc-script' }, rows);
 }
 
 /** 真冲突：Git 的合并/拣选/拉取冲突类错误码 */
@@ -2311,6 +2547,7 @@ onMounted(() => {
   ro = new ResizeObserver(() => syncStageSize());
   window.addEventListener('resize', onWindowResize);
   window.addEventListener('click', onWindowClickForCatMenu, true);
+  window.addEventListener('keydown', onCanvasKeydown);
   const el = stageEl.value;
   if (el) ro.observe(el);
 });
@@ -2320,6 +2557,7 @@ onBeforeUnmount(() => {
   ro = null;
   window.removeEventListener('resize', onWindowResize);
   window.removeEventListener('click', onWindowClickForCatMenu, true);
+  window.removeEventListener('keydown', onCanvasKeydown);
   window.removeEventListener('pointermove', onNodeDragMove);
   window.removeEventListener('pointermove', onLinkMove);
 });
@@ -2403,7 +2641,7 @@ onBeforeUnmount(() => {
       <aside class="catalog gc-card">
         <div class="col-head">
           <b>分支</b>
-          <span class="muted">{{ branches.length }}</span>
+          <span class="muted">{{ catalogCount }}</span>
         </div>
         <el-input v-model="query" size="small" clearable placeholder="过滤分支" class="cat-search" />
         <div class="cat-list">
@@ -2668,23 +2906,32 @@ onBeforeUnmount(() => {
                   <code class="c-sha">{{ c.sha }}</code>
                   <span class="c-sub">{{ c.subject }}</span>
                 </div>
-                <!-- 更早的提交：展开后才拖得到，拣选常常要往前翻 -->
-                <button
-                  v-if="!historyExhausted(n.key)"
-                  class="commit-more"
-                  :disabled="expandingKey === n.key"
-                  @pointerdown.stop
-                  @click.stop="expandCommits(n.key)"
-                >
-                  {{
-                    expandingKey === n.key
-                      ? '读取中…'
-                      : remainingCommits(n.key) === null
-                        ? '展开更多提交'
-                        : `展开更多（还有 ${remainingCommits(n.key)} 条）`
-                  }}
-                </button>
-                <span v-else class="commit-end">已到分支起点</span>
+                <div class="commit-foot">
+                  <button
+                    v-if="depthOf(n.key) > COMMIT_PAGE"
+                    class="commit-more"
+                    @pointerdown.stop
+                    @click.stop="collapseCommits(n.key)"
+                  >
+                    收起
+                  </button>
+                  <button
+                    v-if="!historyExhausted(n.key)"
+                    class="commit-more"
+                    :disabled="expandingKey === n.key"
+                    @pointerdown.stop
+                    @click.stop="expandCommits(n.key)"
+                  >
+                    {{
+                      expandingKey === n.key
+                        ? '读取中…'
+                        : remainingCommits(n.key) === null
+                          ? '展开更多提交'
+                          : `展开更多（还有 ${remainingCommits(n.key)} 条）`
+                    }}
+                  </button>
+                  <span v-else class="commit-end">已到分支起点</span>
+                </div>
               </div>
               <span
                 class="port"
@@ -2721,40 +2968,55 @@ onBeforeUnmount(() => {
               <span class="muted">待执行 {{ queue.length }} 条 · 已执行 {{ ops.length }} 条</span>
             </div>
 
-            <div v-if="queue.length" class="queue-list">
-              <div
-                v-for="(q, i) in queue"
-                :key="q.id"
-                class="queue-row"
-                :class="{
-                  running: runningId === q.id,
-                  blocked: blockedId === q.id,
-                  skipped: skippedIds.includes(q.id)
-                }"
-              >
-                <span class="q-index">{{ i + 1 }}</span>
-                <span class="q-body">
-                  <span class="q-label">
-                    <b>{{ q.label }}</b>
-                    <span class="mono">{{ q.from }} → {{ q.to }}</span>
+            <div class="queue-pane">
+              <div v-if="queue.length" class="queue-list">
+                <div
+                  v-for="(q, i) in queue"
+                  :key="q.id"
+                  class="queue-row"
+                  :class="{
+                    running: runningId === q.id,
+                    blocked: blockedId === q.id,
+                    skipped: skippedIds.includes(q.id),
+                    dragging: queueDragId === q.id,
+                    'drag-over': queueDragOver === i && queueDragId !== q.id
+                  }"
+                  :draggable="!runningId"
+                  @dragstart="onQueueDragStart($event, q.id)"
+                  @dragover="onQueueDragOver($event, i)"
+                  @drop="onQueueDrop(i)"
+                  @dragend="onQueueDragEnd"
+                >
+                  <span class="q-index">{{ i + 1 }}</span>
+                  <span class="q-body">
+                    <span class="q-label">
+                      <b>{{ q.label }}</b>
+                      <span class="mono">{{ q.from }} → {{ q.to }}</span>
+                    </span>
+                    <span v-for="(st, si) in q.steps ?? []" :key="si" class="q-cmd mono">
+                      {{ si + 1 }}. {{ st.command }}
+                    </span>
+                    <span v-if="!q.steps?.length" class="q-cmd mono">{{ q.command }}</span>
+                    <span v-if="blockedId === q.id" class="q-state danger">冲突，待人工解决</span>
+                    <span v-else-if="runningId === q.id" class="q-state">执行中…</span>
+                    <span v-else-if="skippedIds.includes(q.id)" class="q-state muted">未执行</span>
+                    <span v-else-if="solvedIds.includes(q.id)" class="q-state ok">已解决（人工）</span>
                   </span>
-                  <span v-for="(st, si) in q.steps ?? []" :key="si" class="q-cmd mono">
-                    {{ si + 1 }}. {{ st.command }}
+                  <span class="q-actions">
+                    <button
+                      class="danger"
+                      title="移出队列（不动仓库）"
+                      draggable="false"
+                      @pointerdown.stop
+                      @click.stop="removeQueued(q.id)"
+                    >
+                      ×
+                    </button>
                   </span>
-                  <span v-if="!q.steps?.length" class="q-cmd mono">{{ q.command }}</span>
-                  <span v-if="blockedId === q.id" class="q-state danger">冲突，待人工解决</span>
-                  <span v-else-if="runningId === q.id" class="q-state">执行中…</span>
-                  <span v-else-if="skippedIds.includes(q.id)" class="q-state muted">未执行</span>
-                  <span v-else-if="solvedIds.includes(q.id)" class="q-state ok">已解决（人工）</span>
-                </span>
-                <span class="q-actions">
-                  <button title="上移" @click.stop="moveQueued(q.id, -1)">↑</button>
-                  <button title="下移" @click.stop="moveQueued(q.id, 1)">↓</button>
-                  <button class="danger" title="移出队列（不动仓库）" @click.stop="removeQueued(q.id)">×</button>
-                </span>
+                </div>
               </div>
+              <p v-else class="queue-empty">画布上连一条线就会加到这里。连完一批再点「执行全部」，中途不逐步执行。</p>
             </div>
-            <p v-else class="queue-empty">画布上连一条线就会加到这里。连完一批再点「执行全部」，中途不逐步执行。</p>
 
             <!-- 冲突停下：人工解决后从这里继续 -->
             <div v-if="blockedId" class="queue-conflict">
@@ -2766,48 +3028,50 @@ onBeforeUnmount(() => {
               </div>
             </div>
 
-            <div class="queue-actions">
-              <el-button size="small" type="primary" :disabled="!queue.length || Boolean(runningId)" @click="runQueue">
-                执行全部 {{ queue.length ? `(${queue.length})` : '' }}
-              </el-button>
-              <el-button size="small" :disabled="!queue.length || Boolean(runningId)" @click="clearQueue">
-                清空队列
-              </el-button>
-            </div>
-
-            <p class="scope-note">
-              这里只记录画布上执行过的操作。画布只做跨分支关系：合并 / 推送 / 拉取 /
-              拣选；工作区的暂存、抓取，以及检出、删除、标签等分支级操作不在这里。
-            </p>
-
-            <!-- 队列构成统计；队列空时整块隐藏 -->
-            <div v-if="queueSummary.length" class="covered" title="这批要执行的操作构成">
-              <span class="covered-label">这批</span>
-              <span v-for="c in queueSummary" :key="c.label" class="cov on">{{ c.label }} {{ c.n }}</span>
-            </div>
-
-            <div class="log-list">
-              <div v-for="l in logs" :key="l.id" class="log-row">
-                <span class="l-time mono">{{ l.time }}</span>
-                <span class="l-body">
-                  <span class="l-label">{{ l.label }}</span>
-                  <span class="l-cmd mono">{{ l.tool }} · {{ l.command }}</span>
-                  <span class="l-detail">{{ l.detail }}</span>
-                </span>
-                <button
-                  v-if="l.edgeId"
-                  class="log-x"
-                  title="撤掉这一步，目标卡片的提交一起回退"
-                  @click.stop="removeEdge(l.edgeId)"
-                >
-                  ×
-                </button>
+            <div class="log-foot">
+              <div class="queue-actions">
+                <el-button size="small" type="primary" :disabled="!queue.length || Boolean(runningId)" @click="runQueue">
+                  执行全部 {{ queue.length ? `(${queue.length})` : '' }}
+                </el-button>
+                <el-button size="small" :disabled="!queue.length || Boolean(runningId)" @click="clearQueue">
+                  清空队列
+                </el-button>
               </div>
-              <div v-if="!logs.length" class="log-empty">
-                <template v-if="nodes.length">
-                  还没有执行过任何操作。连线进队列后点「执行全部」，执行过的会出现在这里，可以撤。
-                </template>
-                <template v-else> 从左侧拖一张分支卡进场，再从它右缘的圆点拉一条线到另一张卡。 </template>
+
+              <p class="scope-note">
+                这里只记录画布上执行过的操作。画布只做跨分支关系：合并 / 推送 / 拉取 /
+                拣选；工作区的暂存、抓取，以及检出、删除、标签等分支级操作不在这里。
+              </p>
+
+              <!-- 队列构成统计；队列空时整块隐藏 -->
+              <div v-if="queueSummary.length" class="covered" title="这批要执行的操作构成">
+                <span class="covered-label">这批</span>
+                <span v-for="c in queueSummary" :key="c.label" class="cov on">{{ c.label }} {{ c.n }}</span>
+              </div>
+
+              <div class="log-list">
+                <div v-for="l in logs" :key="l.id" class="log-row">
+                  <span class="l-time mono">{{ l.time }}</span>
+                  <span class="l-body">
+                    <span class="l-label">{{ l.label }}</span>
+                    <span class="l-cmd mono">{{ l.tool }} · {{ l.command }}</span>
+                    <span class="l-detail">{{ l.detail }}</span>
+                  </span>
+                  <button
+                    v-if="l.edgeId"
+                    class="log-x"
+                    title="撤掉这一步，目标卡片的提交一起回退"
+                    @click.stop="removeEdge(l.edgeId)"
+                  >
+                    ×
+                  </button>
+                </div>
+                <div v-if="!logs.length" class="log-empty">
+                  <template v-if="nodes.length">
+                    还没有执行过任何操作。连线进队列后点「执行全部」，执行过的会出现在这里，可以撤。
+                  </template>
+                  <template v-else> 从左侧拖一张分支卡进场，再从它右缘的圆点拉一条线到另一张卡。 </template>
+                </div>
               </div>
             </div>
           </section>
@@ -2821,6 +3085,7 @@ onBeforeUnmount(() => {
         画布上的连线是待执行的脚本：点「执行全部」并确认后才会真的改动仓库；待执行队列不保存，离开页面会丢失。
       </span>
       <span class="spacer" />
+      <span v-if="mode === 'canvas'" class="note-keys">Ctrl+Z 撤销 · Ctrl+Y 重做</span>
     </footer>
 
     <ConfirmDialog
@@ -3034,6 +3299,8 @@ onBeforeUnmount(() => {
   border-radius: 4px;
   cursor: grab;
   min-height: 22px;
+  /* 拖分支时不要先选中文字，否则会抢走拖拽 */
+  user-select: none;
 }
 .cat-row:hover {
   background: var(--gc-line-weak);
@@ -3421,11 +3688,17 @@ onBeforeUnmount(() => {
   overflow-y: auto;
   overscroll-behavior: contain;
 }
-/* 「展开更多」：卡片底部的提交分页入口 */
+/* 「展开更多 / 收起」：卡片底部的提交分页入口 */
+.commit-foot {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  margin: 3px 6px 0;
+}
 .commit-more {
   display: block;
-  width: calc(100% - 12px);
-  margin: 3px 6px 0;
+  width: 100%;
+  margin: 0;
   padding: 2px 0;
   border: 1px dashed var(--gc-line);
   border-radius: 4px;
@@ -3445,7 +3718,7 @@ onBeforeUnmount(() => {
 }
 .commit-end {
   display: block;
-  margin: 3px 6px 0;
+  margin: 0;
   font-size: var(--gc-fs-micro);
   color: var(--gc-text-3);
   text-align: center;
@@ -3586,14 +3859,19 @@ onBeforeUnmount(() => {
   background: var(--gc-amber-weak);
   color: var(--gc-amber);
 }
-/* 队列 */
+/* 队列占满操作流剩余高度；说明和已执行记录固定在底部 */
+.queue-pane {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+}
 .queue-list {
   display: flex;
   flex-direction: column;
   gap: 4px;
   margin: 6px 0;
-  max-height: 42%;
-  overflow: auto;
 }
 .queue-row {
   display: flex;
@@ -3603,10 +3881,19 @@ onBeforeUnmount(() => {
   border: 1px solid var(--gc-line);
   border-radius: 5px;
   background: var(--gc-overlay);
+  user-select: none;
+  cursor: grab;
+}
+.queue-row:active {
+  cursor: grabbing;
+}
+.queue-row.dragging {
+  opacity: 0.45;
 }
 .queue-row.running {
   border-color: var(--gc-accent);
   box-shadow: var(--gc-glow-sm);
+  cursor: default;
 }
 .queue-row.blocked {
   border-color: var(--gc-red);
@@ -3614,6 +3901,10 @@ onBeforeUnmount(() => {
 }
 .queue-row.skipped {
   opacity: 0.5;
+}
+.queue-row.drag-over {
+  border-color: var(--gc-accent);
+  background: var(--gc-accent-weak);
 }
 .q-index {
   width: 18px;
@@ -3958,6 +4249,12 @@ onBeforeUnmount(() => {
   border-radius: 6px;
   background: var(--gc-card);
 }
+.log-foot {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
 .covered {
   display: flex;
   flex-wrap: wrap;
@@ -3982,8 +4279,8 @@ onBeforeUnmount(() => {
   line-height: 16px;
 }
 .log-list {
-  flex: 1;
-  min-height: 0;
+  flex: none;
+  max-height: 220px;
   overflow: auto;
   display: flex;
   flex-direction: column;
@@ -4067,6 +4364,12 @@ onBeforeUnmount(() => {
 .note-idle {
   color: var(--gc-text-3);
   font-size: var(--gc-fs-meta);
+}
+.note-keys {
+  flex: none;
+  color: var(--gc-text-3);
+  font-size: var(--gc-fs-micro);
+  white-space: nowrap;
 }
 .spacer {
   flex: 1;

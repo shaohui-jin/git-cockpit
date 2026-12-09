@@ -590,6 +590,60 @@ body,
   padding-top: var(--gc-gap);
 }
 
+/* ---- 待执行脚本预览：确认框里的等宽脚本块 ---- */
+/* customClass 落在 .el-message-box 本身：加宽并让正文铺满，避免脚本被挤窄后折行 */
+.el-message-box.gc-script-box {
+  --el-messagebox-width: 860px;
+  width: min(860px, calc(100vw - 48px));
+  max-width: calc(100vw - 48px);
+}
+.el-message-box.gc-script-box .el-message-box__container {
+  align-items: stretch;
+}
+.el-message-box.gc-script-box .el-message-box__message {
+  flex: 1;
+  min-width: 0;
+}
+.el-message-box.gc-script-box .el-message-box__content {
+  padding: 0;
+  max-height: min(60vh, 560px);
+  overflow: auto;
+}
+.gc-script {
+  margin: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--gc-line);
+  border-radius: var(--gc-radius);
+  background: var(--gc-overlay);
+  font-family: var(--gc-font-mono);
+  font-size: var(--gc-fs-meta);
+  line-height: 1.6;
+  white-space: pre;
+  overflow-x: auto;
+  user-select: text;
+}
+/* 每行自己禁止折行，不依赖祖先继承 */
+.gc-sh-line {
+  white-space: nowrap;
+}
+/* 节点之间空一行 */
+.gc-sh-gap {
+  height: 8px;
+}
+.gc-sh-comment {
+  color: var(--gc-green);
+}
+.gc-sh-git {
+  color: var(--gc-accent-text);
+}
+.gc-sh-sub {
+  color: var(--gc-text);
+}
+.gc-sh-op {
+  color: var(--gc-amber);
+  padding: 0 2px;
+}
+
 /* ---- 下拉 / 右键菜单：行高 --gc-line，字号 --gc-text；阴影走 --gc-shadow-menu ---- */
 .el-dropdown-menu {
   padding: 4px 0;
