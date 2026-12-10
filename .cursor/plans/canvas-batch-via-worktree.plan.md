@@ -42,10 +42,10 @@ private async runOnBranch(
 
 分流：
 
-| 目标分支 | 做法 |
-| --- | --- |
-| 空或等于当前 HEAD | `action(this.repoPath, run)`，走原路径 |
-| 不是 HEAD | 建 worktree 直接检出目标分支，命令在里面执行 |
+| 目标分支          | 做法                                         |
+| ----------------- | -------------------------------------------- |
+| 空或等于当前 HEAD | `action(this.repoPath, run)`，走原路径       |
+| 不是 HEAD         | 建 worktree 直接检出目标分支，命令在里面执行 |
 
 执行序列：
 

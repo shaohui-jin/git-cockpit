@@ -33,7 +33,7 @@ const AI_SIGNATURES = [
   /^\s*co-authored-by:\s*claude(\s+code)?\b/i,
   /^\s*co-authored-by:\s*(windsurf|codeium|devin|aider)\b/i,
   // 「Generated with …」类页脚：Cursor / Copilot 都会加，且常带 🤖
-  /^\s*(?:🤖\s*)?generated\s+(?:with|by)\s+\[?\s*(cursor|copilot|claude|codeium)/i,
+  /^\s*(?:🤖\s*)?generated\s+(?:with|by)\s+\[?\s*(cursor|copilot|claude|codeium)/i
 ];
 
 /** 这一行是不是该删的尾注 */
@@ -104,9 +104,7 @@ function main() {
 
   writeFileSync(file, message, 'utf8');
   // 提示走 stderr：stdout 会被 git 吞进编辑器，看不见
-  process.stderr.write(
-    `[commit-msg] 已移除 ${removed.length} 条 AI 协作尾注（约定：不加 AI 作者）\n`,
-  );
+  process.stderr.write(`[commit-msg] 已移除 ${removed.length} 条 AI 协作尾注（约定：不加 AI 作者）\n`);
   for (const line of removed) process.stderr.write(`[commit-msg]   - ${line.trim()}\n`);
 }
 

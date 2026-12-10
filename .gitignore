@@ -24,6 +24,9 @@ packages/e2e/test-results/
 packages/e2e/playwright-report/
 packages/e2e/blob-report/
 
+# 截图脚本临时仓库（packages/e2e/shoot-readme.mjs）
+.tmp-shoot-readme/
+
 # 单元测试临时目录（vitest 每个 worker 一个子目录）
 packages/*/test/tmp/
 

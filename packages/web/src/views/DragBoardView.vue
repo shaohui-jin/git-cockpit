@@ -1954,11 +1954,7 @@ function isConflictError(err: { code?: string; message?: string } | undefined): 
  * 左栏的单分支操作也进同一个操作流排队，点「执行全部」统一执行。
  * 它们不画连线（`direct: true`），也不参与提交重放。
  */
-function enqueueDirect(
-  label: string,
-  steps: QueuedStep[],
-  extra: Partial<CanvasEdge> = {}
-): void {
+function enqueueDirect(label: string, steps: QueuedStep[], extra: Partial<CanvasEdge> = {}): void {
   if (!steps.length) return;
   // 同一条命令不重复排
   if (queue.value.some((q) => q.direct && q.label === label)) {
@@ -1986,11 +1982,9 @@ function enqueueDirect(
 
 /** 检出 */
 function checkoutBranch(name: string): void {
-  enqueueDirect(
-    `检出 ${name}`,
-    [{ tool: 'git_checkout', params: { branch: name }, command: `git switch ${name}` }],
-    { opKey: name }
-  );
+  enqueueDirect(`检出 ${name}`, [{ tool: 'git_checkout', params: { branch: name }, command: `git switch ${name}` }], {
+    opKey: name
+  });
 }
 
 /** 合并到当前分支：git_merge 恒作用于 HEAD */
@@ -3065,7 +3059,12 @@ onBeforeUnmount(() => {
 
             <div class="log-foot">
               <div class="queue-actions">
-                <el-button size="small" type="primary" :disabled="!queue.length || Boolean(runningId)" @click="runQueue">
+                <el-button
+                  size="small"
+                  type="primary"
+                  :disabled="!queue.length || Boolean(runningId)"
+                  @click="runQueue"
+                >
                   执行全部 {{ queue.length ? `(${queue.length})` : '' }}
                 </el-button>
                 <el-button size="small" :disabled="!queue.length || Boolean(runningId)" @click="clearQueue">
@@ -3122,9 +3121,7 @@ onBeforeUnmount(() => {
           <li @click="onCatMenu('fetch')">抓取<span class="menu-cmd mono">fetch --prune</span></li>
         </template>
         <template v-else-if="branchOf(catMenuFor)?.remote">
-          <li @click="onCatMenu('checkout-as')">
-            检出为本地分支<span class="menu-cmd mono">switch -c</span>
-          </li>
+          <li @click="onCatMenu('checkout-as')">检出为本地分支<span class="menu-cmd mono">switch -c</span></li>
           <li @click="onCatMenu('merge')">合并到当前分支<span class="menu-cmd mono">merge</span></li>
           <li @click="onCatMenu('fetch')">抓取<span class="menu-cmd mono">fetch --prune</span></li>
           <li @click="onCatMenu('pull')">拉取到本地分支<span class="menu-cmd mono">pull</span></li>

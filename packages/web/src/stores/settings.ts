@@ -1,13 +1,6 @@
 import { defineStore } from 'pinia';
 import * as api from '@/api/client';
-import type {
-  MrCurrentHost,
-  MrSettings,
-  MrTemplate,
-  PermissionsPayload,
-  RemoteInfo,
-  ToolSummary
-} from '@/api/types';
+import type { MrCurrentHost, MrSettings, MrTemplate, PermissionsPayload, RemoteInfo, ToolSummary } from '@/api/types';
 
 interface State {
   permissions: PermissionsPayload | null;

@@ -5,12 +5,7 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { randomBytes } from 'node:crypto';
-import {
-  DEFAULT_CONFIG,
-  expandHome,
-  normalizeMrConfig,
-  normalizePermissions
-} from '@shaohui_jin/git-cockpit-core';
+import { DEFAULT_CONFIG, expandHome, normalizeMrConfig, normalizePermissions } from '@shaohui_jin/git-cockpit-core';
 import type { GitCockpitConfig, MrConfigRaw } from '@shaohui_jin/git-cockpit-core';
 
 export type DeepPartial<T> = {

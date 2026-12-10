@@ -17,7 +17,7 @@ test('剥掉 Cursor 尾注，正文保持不变', () => {
     '这里是正文，解释为什么。',
     '',
     'Co-authored-by: Cursor <cursoragent@cursor.com>',
-    '',
+    ''
   ].join('\n');
 
   const { message, removed } = stripAiTrailers(input);
@@ -33,12 +33,7 @@ test('没有尾注时原样返回', () => {
 });
 
 test('保留真人的 Co-authored-by', () => {
-  const input = [
-    'feat: 结对完成',
-    '',
-    'Co-authored-by: 张三 <zhangsan@example.com>',
-    '',
-  ].join('\n');
+  const input = ['feat: 结对完成', '', 'Co-authored-by: 张三 <zhangsan@example.com>', ''].join('\n');
 
   const { message, removed } = stripAiTrailers(input);
   assert.deepEqual(removed, []);
@@ -51,7 +46,7 @@ test('AI 与真人尾注并存时只删 AI 那条', () => {
     '',
     'Co-authored-by: 张三 <zhangsan@example.com>',
     'Co-authored-by: Cursor <cursoragent@cursor.com>',
-    '',
+    ''
   ].join('\n');
 
   const { message, removed } = stripAiTrailers(input);
@@ -63,12 +58,9 @@ test('AI 与真人尾注并存时只删 AI 那条', () => {
 });
 
 test('正文中间提到 Co-authored-by 不被误删', () => {
-  const input = [
-    'docs: 说明提交约定',
-    '',
-    '不写 Co-authored-by: Cursor 这类尾注，Author 只留仓库主人。',
-    '',
-  ].join('\n');
+  const input = ['docs: 说明提交约定', '', '不写 Co-authored-by: Cursor 这类尾注，Author 只留仓库主人。', ''].join(
+    '\n'
+  );
 
   const { message, removed } = stripAiTrailers(input);
   assert.deepEqual(removed, []);
@@ -76,24 +68,14 @@ test('正文中间提到 Co-authored-by 不被误删', () => {
 });
 
 test('正文本身以 Key: value 结尾也不误伤', () => {
-  const input = [
-    'fix: 修配置',
-    '',
-    '注意: 这一行不是尾注，是正文的一部分。',
-    '',
-  ].join('\n');
+  const input = ['fix: 修配置', '', '注意: 这一行不是尾注，是正文的一部分。', ''].join('\n');
 
   const { message, removed } = stripAiTrailers(input);
   assert.deepEqual(removed, []);
 });
 
 test('Generated with 页脚也会被剥掉', () => {
-  const input = [
-    'feat: 某功能',
-    '',
-    'Generated with [Cursor](https://cursor.com)',
-    '',
-  ].join('\n');
+  const input = ['feat: 某功能', '', 'Generated with [Cursor](https://cursor.com)', ''].join('\n');
 
   const { message, removed } = stripAiTrailers(input);
   assert.equal(removed.length, 1);
@@ -113,7 +95,7 @@ test('多条 AI 尾注一次清空', () => {
     '',
     'Co-authored-by: Cursor <cursoragent@cursor.com>',
     'Co-authored-by: Copilot <noreply@github.com>',
-    '',
+    ''
   ].join('\n');
 
   const { message, removed } = stripAiTrailers(input);

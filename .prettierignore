@@ -11,3 +11,4 @@ pnpm-lock.yaml
 packages/*/test/tmp/**
 apps/desktop/release/**
 .git-cockpit/
+.tmp-shoot-readme/

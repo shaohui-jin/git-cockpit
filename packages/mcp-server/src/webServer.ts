@@ -775,11 +775,7 @@ export async function createWebServer(
     };
   }>('/api/settings', async (req, reply) => {
     const patch = req.body ?? {};
-    if (
-      patch.permissions === undefined &&
-      patch.mr === undefined &&
-      patch.git === undefined
-    ) {
+    if (patch.permissions === undefined && patch.mr === undefined && patch.git === undefined) {
       return reply.code(400).send({ error: '仅支持更新 permissions、git 或 mr 段' });
     }
     let pendingTokenStatus: MrTokenStatus | undefined;

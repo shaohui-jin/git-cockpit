@@ -13,7 +13,7 @@ import { ApiError, shutdownService, subscribeEvents } from '@/api/client';
 import { useRevision } from '@/composables/revision';
 import { jobLine, notifyJobEnded } from '@/utils/jobNotify';
 
-type DockItem = { path: string; label: string; icon: string };
+type DockItem = { path: string; label: string; icon: string; mark?: string };
 
 const repos = useReposStore();
 const settings = useSettingsStore();
@@ -39,7 +39,7 @@ const pageMeta = computed(() => PAGE_META[route.path] ?? null);
 const workItems: DockItem[] = [
   { path: '/dashboard', label: '工作台', icon: 'gauge' },
   { path: '/status', label: '状态', icon: 'activity' },
-  { path: '/drag', label: '画布', icon: 'drag' },
+  { path: '/drag', label: '画布', icon: 'drag', mark: '测试功能' },
   { path: '/merge', label: '合并', icon: 'git-merge' }
 ];
 const systemItems: DockItem[] = [
@@ -317,6 +317,7 @@ onUnmounted(() => {
       >
         <GcIcon :name="m.icon" class="dock-ico" />
         <span class="dock-label">{{ m.label }}</span>
+        <span v-if="m.mark" class="dock-mark">{{ m.mark }}</span>
         <span v-if="m.path === '/jobs' && jobs.runningCount" class="dock-count">{{ jobs.runningCount }}</span>
       </button>
     </nav>
@@ -611,6 +612,29 @@ onUnmounted(() => {
   height: 2px;
   border-radius: 0 0 2px 2px;
   background: var(--gc-accent);
+}
+.dock-btn:has(.dock-mark) {
+  width: 76px;
+}
+.dock-btn.on:has(.dock-mark)::before {
+  content: none;
+}
+.dock-mark {
+  position: absolute;
+  top: 0;
+  left: 50%;
+  z-index: 1;
+  height: 14px;
+  padding: 0 4px;
+  border-radius: var(--gc-r-tag);
+  background: var(--gc-amber-strong);
+  color: var(--gc-page);
+  font-size: var(--gc-fs-micro);
+  font-weight: 600;
+  line-height: 14px;
+  white-space: nowrap;
+  pointer-events: none;
+  transform: translate(-50%, -50%);
 }
 .dock-count {
   position: absolute;

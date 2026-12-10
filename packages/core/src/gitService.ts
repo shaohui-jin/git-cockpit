@@ -1256,9 +1256,7 @@ export class GitService extends EventEmitter {
         cmd,
         'medium',
         undefined,
-        elsewhere
-          ? `将在独立 worktree 中拉取并合并到 ${into}（主工作区不切换）`
-          : '将从远程拉取并合并更改'
+        elsewhere ? `将在独立 worktree 中拉取并合并到 ${into}（主工作区不切换）` : '将从远程拉取并合并更改'
       );
     }
 
@@ -1271,10 +1269,7 @@ export class GitService extends EventEmitter {
         } catch (e) {
           const text = e instanceof GitOperationError ? e.message : String(e);
           if (/conflict|CONFLICT/i.test(text)) {
-            throw new GitOperationError(
-              `拉取产生冲突，已回滚（${into || '当前分支'} 未改动）`,
-              'PULL_CONFLICT'
-            );
+            throw new GitOperationError(`拉取产生冲突，已回滚（${into || '当前分支'} 未改动）`, 'PULL_CONFLICT');
           }
           if (/no tracking information for the current branch/i.test(text)) {
             throw new GitOperationError('当前分支没有上游，无法拉取', 'NO_UPSTREAM');
@@ -1282,10 +1277,7 @@ export class GitService extends EventEmitter {
           throw e;
         }
         if (/conflict|CONFLICT/.test(out)) {
-          throw new GitOperationError(
-            `拉取产生冲突，已回滚（${into || '当前分支'} 未改动）`,
-            'PULL_CONFLICT'
-          );
+          throw new GitOperationError(`拉取产生冲突，已回滚（${into || '当前分支'} 未改动）`, 'PULL_CONFLICT');
         }
         return out;
       });
