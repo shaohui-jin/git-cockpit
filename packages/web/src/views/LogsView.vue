@@ -68,8 +68,8 @@ function formatTime(iso: string): string {
 function sourceLabel(src: string): string {
   if (src === 'mcp') return 'MCP';
   if (src === 'web') return 'Web';
-  if (src === 'chat') return 'Chat';
-  return 'CLI';
+  if (src === 'cli') return 'CLI';
+  return src || '未知';
 }
 
 function parseParams(p: unknown): string {

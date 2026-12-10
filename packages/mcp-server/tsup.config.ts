@@ -21,8 +21,6 @@ export default {
     '@fastify/swagger',
     '@fastify/swagger-ui',
     'zod',
-    'zod-to-json-schema',
-    'ai',
-    '@ai-sdk/openai'
+    'zod-to-json-schema'
   ]
 };

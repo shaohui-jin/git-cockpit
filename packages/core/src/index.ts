@@ -25,7 +25,6 @@ export * from './jobTypes.ts';
 export * from './jobStore.ts';
 export * from './jobEngine.ts';
 export * from './db.ts';
-export * from './chatLog.ts';
 export {
   branchNameForMr,
   classifyMergePair,
@@ -82,14 +81,5 @@ export {
   validateMrTemplateFields
 } from './mrTemplate.ts';
 export { maskToken, validateMrToken, validateGithubTokenFormat, validateGitlabTokenFormat } from './mrToken.ts';
-export {
-  normalizeLlmConfig,
-  publicLlmConfig,
-  validateLlmApiKeyFormat,
-  applyLlmEnvOverrides,
-  llmBaseUrl,
-  shouldProbeLlm,
-  probeLlmEndpoint
-} from './llm.ts';
 export { trustSystemCa, describeFetchError } from './trustSystemCa.ts';
 export { crossPairs, clearMergeSurveyCache, MAX_SURVEY_PAIRS, parseTempBranches } from './survey.ts';

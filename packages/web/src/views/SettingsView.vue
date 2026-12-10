@@ -17,11 +17,11 @@ const GH_INSTALL_URL = 'https://cli.github.com/';
 const GLAB_INSTALL_URL = 'https://gitlab.com/gitlab-org/cli/-/releases';
 const GH_TOKEN_CREATE_URL = 'https://github.com/settings/tokens/new?scopes=repo&description=Git%20Cockpit';
 
-type SettingsTab = 'git' | 'mr' | 'template' | 'llm';
+type SettingsTab = 'git' | 'mr' | 'template';
 const activeTab = computed<SettingsTab>({
   get: () => {
     const tab = route.query.tab;
-    if (tab === 'git' || tab === 'template' || tab === 'llm') return tab;
+    if (tab === 'git' || tab === 'template') return tab;
     return 'mr';
   },
   set: (name) => {
@@ -44,9 +44,6 @@ const loaded = ref(false);
 const method = ref<MrMethod>('browser');
 const selectedRemote = ref('origin');
 const tokenInput = ref('');
-const llmKeyInput = ref('');
-const llmModel = ref('gpt-4.1');
-const llmBaseUrl = ref('');
 const apiBaseUrl = ref('');
 const showAdvanced = ref(false);
 const validatingToken = ref(false);
@@ -275,14 +272,12 @@ async function reloadSettings(opts?: { validateToken?: boolean }): Promise<void>
     method.value = coerceMethod(settings.mr?.method ?? method.value);
     selectedRemote.value = current.value?.remote || selectedRemote.value;
   }
-  syncLlmForm();
 }
 
 onMounted(async () => {
   await reloadSettings();
   syncGitDraft();
   syncMrForm();
-  syncLlmForm();
 });
 
 watch(
@@ -314,7 +309,6 @@ watch(activeTab, (tab, prev) => {
 const settingTabs: Array<{ id: SettingsTab; label: string }> = [
   { id: 'mr', label: 'MR 配置' },
   { id: 'template', label: '正文规范' },
-  { id: 'llm', label: '模型' },
   { id: 'git', label: 'Git 操作' }
 ];
 
@@ -481,52 +475,6 @@ async function redetectCli(): Promise<void> {
     return;
   }
   ElMessage.success('已重新检测本机 gh / glab');
-}
-
-function syncLlmForm(): void {
-  llmModel.value = settings.llm?.model || 'gpt-4.1';
-  llmBaseUrl.value = settings.llm?.baseUrl || '';
-  llmKeyInput.value = '';
-}
-
-async function saveLlm(): Promise<void> {
-  try {
-    await settings.save(
-      {
-        llm: {
-          provider: 'openai',
-          model: llmModel.value.trim() || 'gpt-4.1',
-          baseUrl: llmBaseUrl.value.trim(),
-          ...(llmKeyInput.value.trim() ? { apiKey: llmKeyInput.value.trim() } : {})
-        }
-      },
-      repoId()
-    );
-    llmKeyInput.value = '';
-    ElMessage.success('已保存模型配置');
-  } catch (err) {
-    ElMessage.error(err instanceof Error ? err.message : String(err));
-  }
-}
-
-async function clearLlmKey(): Promise<void> {
-  try {
-    await ElMessageBox.confirm('清除已保存的模型 API Key？聊天将无法调用模型。', '确认', {
-      confirmButtonText: '清除',
-      cancelButtonText: '取消',
-      type: 'warning',
-      closeOnClickModal: false
-    });
-  } catch {
-    return;
-  }
-  try {
-    await settings.save({ llm: { clearKey: true } }, repoId());
-    llmKeyInput.value = '';
-    ElMessage.success('已清除');
-  } catch (err) {
-    ElMessage.error(err instanceof Error ? err.message : String(err));
-  }
 }
 </script>
 
@@ -747,61 +695,6 @@ async function clearLlmKey(): Promise<void> {
           <div class="set-body">
             <MrTemplateSettings />
           </div>
-        </div>
-      </section>
-
-      <section v-show="activeTab === 'llm'" class="tab-pane">
-        <div class="set-card">
-          <header class="card-head">
-            <GcIcon name="cpu" :size="14" />
-            <h3>聊天模型</h3>
-            <span class="spacer" />
-            <span class="chip plain">OpenAI 兼容</span>
-          </header>
-          <div class="set-body">
-            <p class="fhint">
-              Key 与 MR Token 一样只存在本机设置里，不进 MCP 工具参数，页面不回填明文。浏览器和桌面同一套配置。
-            </p>
-            <div class="frow">
-              <label>模型名</label>
-              <div class="fc">
-                <div class="fctrl">
-                  <el-input v-model="llmModel" placeholder="gpt-4.1" />
-                </div>
-              </div>
-            </div>
-            <div class="frow">
-              <label>Base URL</label>
-              <div class="fc">
-                <div class="fctrl">
-                  <el-input v-model="llmBaseUrl" placeholder="空 = https://api.openai.com/v1 ；兼容网关填到 /v1" />
-                </div>
-                <span class="fhint">留空使用官方地址；自建网关需兼容 /v1/chat/completions 协议。</span>
-              </div>
-            </div>
-            <div class="frow">
-              <label>API Key</label>
-              <div class="fc">
-                <div class="fctrl">
-                  <el-input
-                    v-model="llmKeyInput"
-                    type="password"
-                    show-password
-                    autocomplete="new-password"
-                    :placeholder="
-                      settings.llm?.tokenSet ? `已保存 ${settings.llm.tokenPreview}，输入新 Key 覆盖` : 'sk-…'
-                    "
-                  />
-                </div>
-              </div>
-            </div>
-          </div>
-          <footer class="card-foot">
-            <span class="saved">任务执行本身不消耗模型额度</span>
-            <span class="spacer" />
-            <el-button :disabled="!settings.llm?.tokenSet || settings.saving" @click="clearLlmKey">清除 Key</el-button>
-            <el-button type="primary" :loading="settings.saving" @click="saveLlm">保存</el-button>
-          </footer>
         </div>
       </section>
 

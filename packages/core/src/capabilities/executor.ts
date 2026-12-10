@@ -47,7 +47,7 @@ function takeMcpPreview(tool: string, repoPath: string, args: Record<string, unk
   return true;
 }
 
-/** MCP 写操作：真执行前必须有一次相同参数的成功干跑。网页和聊天不走这里。 */
+/** MCP 写操作：真执行前必须有一次相同参数的成功干跑。网页不走这里。 */
 function mcpWriteNeedsPreview(source: string, risk: string, dryRun: boolean): boolean {
   return source === 'mcp' && !dryRun && (risk === 'write' || risk === 'dangerous');
 }
@@ -114,7 +114,7 @@ export async function executeCapability(
       return { tool: def.name, source: ctx.source, dryRun, success: false, error: e, durationMs: Date.now() - t0 };
     }
 
-    if ((ctx.source === 'mcp' || ctx.source === 'chat') && Array.isArray(args.files) && args.files.length > 0) {
+    if (ctx.source === 'mcp' && Array.isArray(args.files) && args.files.length > 0) {
       if (
         def.name === 'git_apply_resolve' ||
         def.name === 'git_merge_continue' ||

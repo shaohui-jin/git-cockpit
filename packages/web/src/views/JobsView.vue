@@ -6,7 +6,7 @@ import { useJobsStore } from '@/stores/jobs';
 import * as api from '@/api/client';
 import CloneDialog from '@/components/CloneDialog.vue';
 import { jobLine, kindLabel, notifyJobStarted, statusLabel } from '@/utils/jobNotify';
-import { repoLeaf } from '@/stores/chat';
+import { repoLeaf } from '@/utils/repoPath';
 import { relTime } from '@/utils/time';
 import { getDesktopBridge } from '@/desktopBridge';
 import type { CloneJobSummary, JobStatus } from '@/api/types';

@@ -14,14 +14,11 @@ import type {
   HealthInfo,
   ServiceUpdateInfo,
   JobProgressPayload,
-  ChatConversationSummary,
-  ChatLogMessage,
   LogEntry,
   MrSettings,
   MrTemplate,
   OpenedRepo,
   PermissionsPayload,
-  PublicLlmConfig,
   ReflogEntry,
   RemoteInfo,
   RepoOverview,
@@ -39,7 +36,6 @@ import type {
   PrepareMrResult,
   ConflictBlameResult
 } from './types';
-import { readChatByteStream, type ChatEvent } from '@/components/chat/events';
 
 /** 后端 DiffResult 把 +/- 放在 stats 里，前端类型是平铺字段 */
 type DiffPayload = DiffResult & { stats?: { insertions?: number; deletions?: number } };
@@ -395,13 +391,6 @@ export function updateSettings(
   body: {
     permissions?: Partial<PermissionsPayload>;
     git?: { allowedRepos?: string[] };
-    llm?: {
-      provider?: PublicLlmConfig['provider'];
-      model?: string;
-      baseUrl?: string;
-      apiKey?: string;
-      clearKey?: boolean;
-    };
     mr?: {
       method?: MrSettings['method'];
       defaultRemote?: string;
@@ -416,7 +405,7 @@ export function updateSettings(
     };
   },
   repoId?: number | null
-): Promise<{ ok: boolean; mr?: MrSettings; llm?: PublicLlmConfig }> {
+): Promise<{ ok: boolean; mr?: MrSettings }> {
   const q = repoId != null ? `?repoId=${repoId}` : '';
   return request('PUT', `/api/settings${q}`, body);
 }
@@ -467,83 +456,6 @@ export async function shutdownService(opts?: { force?: boolean }): Promise<void>
     /* 非 JSON */
   }
   throw new ApiError(message, res.status);
-}
-
-export interface ChatSseHandlers {
-  onEvent?: (event: ChatEvent) => void;
-}
-
-export async function streamChat(
-  body: { messages: Array<{ role: 'user' | 'assistant'; content: string }>; repoPath: string; sessionId: string },
-  handlers: ChatSseHandlers,
-  signal?: AbortSignal
-): Promise<void> {
-  const secret = await loadSecret();
-  const headers: Record<string, string> = {
-    'Content-Type': 'application/json',
-    Accept: 'text/event-stream'
-  };
-  if (secret) headers['X-Git-Cockpit-Secret'] = secret;
-  const res = await fetch('/api/chat', {
-    method: 'POST',
-    headers,
-    body: JSON.stringify(body),
-    signal
-  });
-  if (!res.ok) {
-    let msg = `HTTP ${res.status}`;
-    try {
-      const j = (await res.json()) as { error?: string };
-      if (j.error) msg = j.error;
-    } catch {
-      /* ignore */
-    }
-    throw new Error(msg);
-  }
-  if (!res.body) throw new Error('无法读取对话流');
-  await readChatByteStream(res.body, (event) => handlers.onEvent?.(event));
-}
-
-export function listChatConversations(
-  opts: { repoPath?: string; limit?: number } = {}
-): Promise<{ conversations: ChatConversationSummary[] }> {
-  const q = new URLSearchParams();
-  if (opts.repoPath) q.set('repoPath', opts.repoPath);
-  if (opts.limit) q.set('limit', String(opts.limit));
-  const qs = q.toString();
-  return request('GET', `/api/chat/conversations${qs ? `?${qs}` : ''}`);
-}
-
-export function getChatConversation(
-  id: string
-): Promise<{ conversation: ChatConversationSummary; messages: ChatLogMessage[] }> {
-  return request('GET', `/api/chat/conversations/${encodeURIComponent(id)}`);
-}
-
-export function deleteChatConversation(id: string): Promise<{ ok: boolean }> {
-  return request('DELETE', `/api/chat/conversations/${encodeURIComponent(id)}`);
-}
-
-export function appendChatMessages(
-  id: string,
-  body: {
-    repoPath: string;
-    messages: Array<{ role: ChatLogMessage['role']; text: string; tool?: string | null; success?: boolean | null }>;
-  }
-): Promise<{ conversation: ChatConversationSummary }> {
-  return request('POST', `/api/chat/conversations/${encodeURIComponent(id)}/messages`, body);
-}
-
-export function confirmChat(
-  token: string,
-  opts?: { cancel?: boolean }
-): Promise<{
-  ok: boolean;
-  error?: string;
-  tool?: string;
-  preview?: { command: string; affectedFiles: string[] };
-}> {
-  return request('POST', '/api/chat/confirm', { token, cancel: Boolean(opts?.cancel) });
 }
 
 /** SSE：订阅仓库变化事件。返回取消函数。 */

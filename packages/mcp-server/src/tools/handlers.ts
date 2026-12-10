@@ -11,7 +11,7 @@ export type ToolExecutionResult = ExecutionResult;
 
 export interface ToolExecutionContext {
   runtime: Runtime;
-  source: 'mcp' | 'web' | 'cli' | 'chat';
+  source: 'mcp' | 'web' | 'cli';
   /** 上层已解析的仓库（Web 路由提供 repoId；MCP session 提供 repoId/repoPath 默认值） */
   repoId?: number;
   repoPath?: string;

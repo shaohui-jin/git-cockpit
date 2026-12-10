@@ -18,18 +18,11 @@ export const router = createRouter({
       path: '/drag',
       name: 'drag',
       component: () => import('@/views/DragBoardView.vue'),
-      meta: { title: '拖拽' }
+      meta: { title: '画布' }
     },
     { path: '/merge', name: 'merge', component: () => import('@/views/MergeView.vue'), meta: { title: '合并' } },
-    { path: '/chat', name: 'chat', component: () => import('@/views/ChatView.vue'), meta: { title: '聊天' } },
     { path: '/matrix', redirect: { path: '/merge', query: { mode: 'matrix' } } },
     { path: '/logs', name: 'logs', component: () => import('@/views/LogsView.vue'), meta: { title: '操作日志' } },
-    {
-      path: '/conversations',
-      name: 'conversations',
-      component: () => import('@/views/ConversationsView.vue'),
-      meta: { title: '对话记录' }
-    },
     {
       path: '/settings',
       name: 'settings',

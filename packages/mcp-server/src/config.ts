@@ -8,7 +8,6 @@ import { randomBytes } from 'node:crypto';
 import {
   DEFAULT_CONFIG,
   expandHome,
-  normalizeLlmConfig,
   normalizeMrConfig,
   normalizePermissions
 } from '@shaohui_jin/git-cockpit-core';
@@ -32,6 +31,11 @@ function deepMerge<T>(target: T, source: unknown): T {
     return out as T;
   }
   return source as T;
+}
+
+/** 旧 config.json 里的 llm 段不再读取、不再写回。 */
+function stripLlm(cfg: GitCockpitConfig): void {
+  delete (cfg as GitCockpitConfig & { llm?: unknown }).llm;
 }
 
 function isPlainObject(v: unknown): v is Record<string, unknown> {
@@ -76,8 +80,8 @@ export class ConfigStore {
     let merged = deepMerge(structuredClone(DEFAULT_CONFIG), fileConfig);
     if (overrides) merged = deepMerge(merged, overrides);
     merged.mr = normalizeMrConfig(merged.mr as MrConfigRaw);
-    merged.llm = normalizeLlmConfig(merged.llm);
     merged.permissions = normalizePermissions(merged.permissions);
+    stripLlm(merged);
     const git = merged.git as GitCockpitConfig['git'] & { maxConcurrentOperations?: number };
     delete git.maxConcurrentOperations;
     merged.git = git;
@@ -94,11 +98,11 @@ export class ConfigStore {
     this.config = {
       ...this.config,
       mr: normalizeMrConfig(this.config.mr as MrConfigRaw),
-      llm: normalizeLlmConfig(this.config.llm),
       permissions: normalizePermissions(this.config.permissions)
     };
     const git = this.config.git as GitCockpitConfig['git'] & { maxConcurrentOperations?: number };
     delete git.maxConcurrentOperations;
+    stripLlm(this.config);
     this.save();
     return this.config;
   }
@@ -107,7 +111,9 @@ export class ConfigStore {
     const dir = expandHome(this.config.storage.dataDir);
     fs.mkdirSync(dir, { recursive: true });
     const file = path.join(dir, 'config.json');
-    fs.writeFileSync(file, JSON.stringify(this.config, null, 2), 'utf8');
+    const payload = { ...this.config } as GitCockpitConfig & { llm?: unknown };
+    delete payload.llm;
+    fs.writeFileSync(file, JSON.stringify(payload, null, 2), 'utf8');
   }
 
   /** 供日志/调试：仅返回脱敏后的配置快照（隐藏敏感键名） */

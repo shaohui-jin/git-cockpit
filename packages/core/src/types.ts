@@ -6,7 +6,7 @@
 export type RiskLevel = 'readonly' | 'write' | 'dangerous';
 
 /** Git 工具动作来源 */
-export type OperationSource = 'mcp' | 'web' | 'cli' | 'chat';
+export type OperationSource = 'mcp' | 'web' | 'cli';
 
 /** 操作结果 */
 export type OperationResult = 'success' | 'error' | 'denied';
@@ -608,26 +608,6 @@ export interface CreateMrResult {
   cliInstallUrl?: string | null;
 }
 
-/** 对话模型：Key 与 MR Token 同级，不进工具参数。GET 只回掩码。 */
-export type LlmProvider = 'openai';
-
-export interface LlmConfig {
-  provider: LlmProvider;
-  model: string;
-  apiKey: string;
-  /** OpenAI 兼容网关根，空则用官方 `https://api.openai.com/v1` */
-  baseUrl: string;
-}
-
-/** 给设置页的公开视图，不含明文 */
-export interface PublicLlmConfig {
-  provider: LlmProvider;
-  model: string;
-  baseUrl: string;
-  tokenSet: boolean;
-  tokenPreview: string;
-}
-
 /** 全局配置（对应 config.json） */
 export interface GitCockpitConfig {
   server: ServerConfig;
@@ -636,7 +616,6 @@ export interface GitCockpitConfig {
   permissions: PermissionsConfig;
   logging: LoggingConfig;
   mr: MrConfig;
-  llm: LlmConfig;
   /** 本机 HTTP 访问密钥。明文只在 config.json，设置快照里打码。 */
   auth: { localSecret: string };
 }
@@ -658,7 +637,6 @@ export const DEFAULT_CONFIG: GitCockpitConfig = {
     repoMethods: {},
     template: null
   },
-  llm: { provider: 'openai', model: 'gpt-4.1', apiKey: '', baseUrl: '' },
   auth: { localSecret: '' }
 };
 

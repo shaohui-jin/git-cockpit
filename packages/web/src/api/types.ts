@@ -260,7 +260,7 @@ export interface ToolSummary {
 
 export interface ToolExecResult {
   tool: string;
-  source: 'mcp' | 'web' | 'cli' | 'chat';
+  source: 'mcp' | 'web' | 'cli';
   dryRun: boolean;
   success: boolean;
   result?: unknown;
@@ -281,26 +281,6 @@ export interface WritePreview {
   affectedFiles?: string[];
   risk: RiskLevel;
   note?: string;
-}
-
-export interface ChatConversationSummary {
-  id: string;
-  repoPath: string;
-  title: string;
-  createdAt: string;
-  updatedAt: string;
-  messageCount: number;
-}
-
-export interface ChatLogMessage {
-  id: number;
-  conversationId: string;
-  role: 'user' | 'assistant' | 'system' | 'tool';
-  text: string;
-  tool: string | null;
-  success: boolean | null;
-  seq: number;
-  createdAt: string;
 }
 
 export interface LogEntry {
@@ -401,22 +381,11 @@ export interface MrSettings {
   template: MrTemplate | null;
 }
 
-export type LlmProvider = 'openai';
-
-export interface PublicLlmConfig {
-  provider: LlmProvider;
-  model: string;
-  baseUrl: string;
-  tokenSet: boolean;
-  tokenPreview: string;
-}
-
 export interface SettingsData {
   permissions: PermissionsPayload;
   tools: ToolSummary[];
   mr: MrSettings;
   git?: { allowedRepos: string[] };
-  llm?: PublicLlmConfig;
 }
 
 export interface HealthInfo {

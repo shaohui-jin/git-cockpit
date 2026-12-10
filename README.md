@@ -39,8 +39,7 @@
 | 一键解决并推送 | 在独立 worktree 落盘，主工作区不动 |
 | MCP 接入 | stdio 与 Streamable HTTP 两种方式，多个客户端共用同一 daemon |
 
-> 完整设计见 [设计文档.md](docs/设计文档.md)。本产品 **不做** Cursor/VS Code 扩展，也不做冲突自动选边。
-> 可选聊天（同一 Web + `/api/chat` + Electron 宿主）见 [docs/聊天壳方案.md](docs/聊天壳方案.md)。
+> 完整设计见 [设计文档.md](docs/设计文档.md)。本产品 **不做** Cursor/VS Code 扩展，也不做冲突自动选边，也不内置对话或模型设置。
 
 ## Monorepo 结构
 
@@ -228,16 +227,12 @@ core 作为 mcp-server 的运行时依赖（`workspace:^`），发布 mcp-server
 
 日常 Git、合并预演、矩阵、开 PR/MR、工作台、MCP 摘要输出、通用后台任务均已落地。已落地行为见 [docs/设计文档.md](docs/设计文档.md)。
 
-可选聊天：`pnpm start` 后打开设置「模型」填 API Key（可填 OpenAI 兼容 Base URL；保存会探活）。开发可用环境变量 `GIT_COCKPIT_LLM_API_KEY` / `GIT_COCKPIT_LLM_MODEL` / `GIT_COCKPIT_LLM_BASE_URL` 覆盖，不写进设置文件。侧栏进「聊天」。写操作会先干跑，确认条展示真实 git 命令后再执行。模型 Key 与 MR Token 一样只在设置里，不进 MCP 工具参数。Cursor 直连 `/mcp` **不经**聊天确认闸。
-
-桌面窗开发：先起带聊天的前端，再开 Electron。窗口标题会带当前地址（应是 `http://127.0.0.1:5173`）。若标题是 `:3000` 或侧栏没有「聊天」，先关掉**所有** Git Cockpit 窗口，再重新 `pnpm desktop:dev`。
+桌面窗开发：先起前端，再开 Electron。窗口标题会带当前地址（应是 `http://127.0.0.1:5173`）。若标题是 `:3000`，先关掉**所有** Git Cockpit 窗口，再重新 `pnpm desktop:dev`。
 
 ```bash
 pnpm start                 # 终端 1：daemon :3000 + Vite :5173
-pnpm desktop:dev           # 终端 2：窗口；侧栏「工作台」下面应有「聊天」
+pnpm desktop:dev           # 终端 2：窗口
 ```
-
-形态与分期见 [docs/聊天壳方案.md](docs/聊天壳方案.md)。
 
 安装包只带窗壳，不含服务。启动时会先探活 `:3000`，未命中则找本机 Node.js 22+，再**试跑** `git-cockpit version` 确认服务可用；不可用（没装 / 依赖损坏）时，打包版会询问后自动执行 `npm i -g @shaohui_jin/git-cockpit-mcp-server@latest`，安装过程有日志窗口、可取消，全局目录不可写时自动改装到用户目录。已有服务时，打包版还会嗅探 npm 是否有更新版，确认后自动停服、升级并重载页面（有进行中任务时不升级）。开发态（`pnpm desktop:dev`）不自动安装/升级，缺失时提示先 `pnpm build`。
 

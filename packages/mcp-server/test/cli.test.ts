@@ -25,8 +25,7 @@ const FAKE_CONFIG = {
   git: { backupOnDangerousOps: true, allowedRepos: [] },
   permissions: { disabledTools: [], requireApprovalFor: [], dryRunDefault: false },
   logging: { level: 'info' },
-  mr: {},
-  llm: {}
+  mr: {}
 };
 
 vi.mock('../src/runtime.ts', () => ({

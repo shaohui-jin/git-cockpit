@@ -746,10 +746,8 @@ watch(repoId, () => {
 watch(revision, () => {
   void refresh();
 });
-watch(contentMode, (mode) => {
+watch(contentMode, () => {
   closeBranchMenu();
-  const ball = document.querySelector('.chat-ball');
-  if (ball instanceof HTMLElement) ball.style.display = mode === 'history' ? 'none' : '';
 });
 
 onMounted(() => {

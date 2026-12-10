@@ -9,11 +9,11 @@
 | --- | --- | --- |
 | 工作台 `/dashboard` | 3 | 仓库管理 + 批量 Fetch / 克隆 |
 | 状态页 `/status` | 30 | 当前分支的全功能操作台 |
-| 拖拽页 `/drag` | 19 | 跨分支批量编排 |
+| 画布 `/drag` | 19 | 跨分支批量编排 |
 
-拖拽页相对状态页，缺 15 项。拖拽页功能上是状态页的子集，差异只在交互方式（单步执行 vs 入队批量），不在能力范围。
+画布相对状态页，缺 15 项。画布功能上是状态页的子集，差异只在交互方式（单步执行 vs 入队批量），不在能力范围。
 
-## 拖拽页已覆盖（19 项）
+## 画布已覆盖（19 项）
 
 **分支与远程（10）**
 
@@ -27,33 +27,33 @@
 
 `merge_continue` `merge_abort` `rebase_continue` `rebase_abort` `cherry_pick_continue` `cherry_pick_abort`
 
-## 拖拽页缺的（15 项）
+## 画布缺的（15 项）
 
 ### 高风险（4）
 
-| 操作 | 状态页 | 拖拽页 | 说明 |
+| 操作 | 状态页 | 画布 | 说明 |
 | --- | --- | --- | --- |
 | `push_force` | 有 | 无 | 强制推送，远程被拒绝时只能换页面 |
 | `reset_hard` | 有 | 无 | 硬重置，需备份确认 |
 | `clean` | 有 | 无 | 清理未跟踪文件 |
 | `rebase` | 有 | 无 | 只能收尾，不能发起 |
 
-`rebase` 是唯一「有半截能力」的地方：拖拽页有 `rebase_continue` / `rebase_abort`，却没有发起入口，等于只能收拾别处发起的变基。
+`rebase` 是唯一「有半截能力」的地方：画布有 `rebase_continue` / `rebase_abort`，却没有发起入口，等于只能收拾别处发起的变基。
 
 ### Stash 家族（4）
 
-| 操作 | 状态页 | 拖拽页 | 说明 |
+| 操作 | 状态页 | 画布 | 说明 |
 | --- | --- | --- | --- |
 | `stash_apply` | 有 | 无 | 应用某条 stash 并保留 |
 | `stash_pop` | 有 | 无 | 恢复并删除该条 |
 | `stash_drop` | 有 | 无 | 丢弃某条 stash |
 | `stash_show` | 有（只读） | 无 | 查看某条 stash 差异 |
 
-拖拽页只能整仓 `stash` 走，没法对某一条做后续处理，因为页面上没有 stash 列表。
+画布只能整仓 `stash` 走，没法对某一条做后续处理，因为页面上没有 stash 列表。
 
 ### Worktree（2）
 
-| 操作 | 状态页 | 拖拽页 |
+| 操作 | 状态页 | 画布 |
 | --- | --- | --- |
 | `worktree_add` | 有 | 无 |
 | `worktree_remove` | 有 | 无 |
@@ -96,18 +96,18 @@
 
 | 类别 | 数量 | 说明 |
 | --- | --- | --- |
-| 拖拽页独有 | 0 | 拖拽页没有状态页做不到的操作 |
+| 画布独有 | 0 | 画布没有状态页做不到的操作 |
 | 状态页独有 | 15 | 见上 |
-| 两页都有 | 19 | 交互不同：状态页单步执行，拖拽页入队批量 |
+| 两页都有 | 19 | 交互不同：状态页单步执行，画布入队批量 |
 
 ## 取舍建议
 
-### 建议补进拖拽页
+### 建议补进画布
 
 | 操作 | 理由 |
 | --- | --- |
 | `rebase` | 唯一半截能力，补上是 1 个菜单项的成本 |
-| `push_force` | 推送是拖拽页主操作，不给强推会在远程拒绝时断链 |
+| `push_force` | 推送是画布主操作，不给强推会在远程拒绝时断链 |
 
 ### 建议不补
 
@@ -119,13 +119,13 @@
 
 ### 优先级低
 
-**选择性 stash**：目前拖拽页只能整仓 stash 走，状态页支持传 `paths` 只 stash 部分文件。若工作区模式要长期用，可复用已有的 `pickedFiles` 补上。
+**选择性 stash**：目前画布只能整仓 stash 走，状态页支持传 `paths` 只 stash 部分文件。若工作区模式要长期用，可复用已有的 `pickedFiles` 补上。
 
 ## 附录：判断依据
 
 - 工具全集：`packages/core/src/permissions.ts`
 - 工作台：`packages/web/src/views/ReposView.vue`
 - 状态页：`packages/web/src/views/StatusView.vue`
-- 拖拽页：`packages/web/src/views/DragBoardView.vue`
+- 画布：`packages/web/src/views/DragBoardView.vue`
 
 只读工具（`status` / `log` / `diff` / `show` / `graph` / `branch_list` / `tag_list` 等）未列入，因为它们不是「可执行操作」。`git_merge_preview` / `git_merge_rehearse` / `git_merge_survey` / `git_merge_order` / `git_mr_prepare` 属于只读预演，也未列入。
