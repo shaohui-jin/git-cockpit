@@ -240,9 +240,24 @@ function isActive(cell: MergeSurveyCell): boolean {
 </script>
 
 <template>
-  <div class="matrix-panel">
-    <section class="gc-glass pad filter-card">
-      <p class="gc-eyebrow">矩阵 · into × from</p>
+  <section class="matrix-panel set-card">
+    <header class="card-head">
+      <GcIcon name="layers" :size="14" />
+      <h3>分支矩阵</h3>
+      <span class="spacer" />
+      <span class="legend">
+        <span class="lg"><i class="sw is-clean" />干净</span>
+        <span class="lg"><i class="sw is-conflicts" />冲突</span>
+        <span class="lg"><i class="sw is-unrelated" />无共祖</span>
+        <span class="lg"><i class="sw is-same" />同名</span>
+        <span class="lg-sep" />
+        <span class="lg"><i class="sw is-stage-local" />本地临时枝</span>
+        <span class="lg"><i class="sw is-stage-resolved" />已处理</span>
+        <span class="lg"><i class="sw is-stage-page" />已开 MR</span>
+      </span>
+    </header>
+    <div class="set-body">
+      <p class="gc-eyebrow">矩阵 · INTO × FROM</p>
       <div class="filter-bar">
         <div class="field">
           <span class="field-label">合入目标 into（可多选）</span>
@@ -287,102 +302,107 @@ function isActive(cell: MergeSurveyCell): boolean {
         每对只跑 merge-tree，不改工作区。点「去预演」选边后只记到本地临时分支（不推送）。格子同时显示预演结果和进度：tip
         没变时预演仍是冲突。 矩阵上再统一：先清剩余冲突，再推送临时分支、申请 MR。不切换当前工作区。
       </p>
-    </section>
 
-    <div v-if="survey" class="matrix-body">
-      <div class="gc-glass pad matrix-table-wrap">
-        <el-alert
-          v-if="surveyStale"
-          title="仓库刚有过写操作，矩阵可能过期"
-          type="warning"
-          show-icon
-          :closable="false"
-          class="stale-alert"
-        >
-          <el-button type="primary" :loading="loading" :disabled="!session.canSurvey" @click="runSurvey"
-            >重新跑矩阵</el-button
+      <div v-if="survey" class="matrix-body">
+        <div class="matrix-table-wrap">
+          <el-alert
+            v-if="surveyStale"
+            title="仓库刚有过写操作，矩阵可能过期"
+            type="warning"
+            show-icon
+            :closable="false"
+            class="stale-alert"
           >
-        </el-alert>
-        <div class="summary">
-          <span>{{ summary.total }} 组</span>
-          <span class="ok">干净 {{ summary.clean }}</span>
-          <span class="bad">冲突 {{ summary.conflicts }}</span>
-          <template v-if="orderPill">
-            <span>建议可连续干净 {{ orderPill.cleanPrefix }}/{{ orderPill.total }}</span>
-            <span v-if="orderPill.improved">原顺序 {{ orderPill.baseline }}</span>
-            <el-radio-group v-if="orderMatches" v-model="orderView" size="small">
-              <el-radio-button value="best">建议顺序</el-radio-button>
-              <el-radio-button value="original">原顺序</el-radio-button>
-            </el-radio-group>
-          </template>
-          <span class="summary-spacer" />
-          <el-button v-if="nextActionText" type="primary" :disabled="!canRun || loading" @click="nextMatrixAction">{{
-            nextActionText
-          }}</el-button>
-        </div>
-        <table class="grid">
-          <thead>
-            <tr>
-              <th class="corner">from \ into</th>
-              <th v-for="intoCol in resultIntos" :key="intoCol" class="mono">{{ intoCol }}</th>
-            </tr>
-          </thead>
-          <tbody>
-            <template v-for="(row, idx) in displayRows" :key="row.kind === 'divider' ? `d-${idx}` : row.from">
-              <tr v-if="row.kind === 'divider'">
-                <td :colspan="resultIntos.length + 1" class="divider">{{ row.reason }}</td>
-              </tr>
-              <tr v-else>
-                <th class="mono row-head">
-                  <span v-if="row.ord" class="ord">{{ row.ord }}</span>
-                  {{ row.from }}
-                </th>
-                <td v-for="col in row.cells" :key="col.into">
-                  <button
-                    v-if="col.cell"
-                    type="button"
-                    class="cell"
-                    :class="[
-                      `is-${col.cell.outcome}`,
-                      `is-stage-${session.stageOf(col.cell)}`,
-                      { active: isActive(col.cell) }
-                    ]"
-                    :title="cellTitle(col.cell)"
-                    @click="session.active = col.cell"
-                  >
-                    {{ cellLabel(col.cell) }}
-                  </button>
-                </td>
-              </tr>
+            <el-button type="primary" :loading="loading" :disabled="!session.canSurvey" @click="runSurvey"
+              >重新跑矩阵</el-button
+            >
+          </el-alert>
+          <div class="summary">
+            <span>{{ summary.total }} 组</span>
+            <span class="ok">干净 {{ summary.clean }}</span>
+            <span class="bad">冲突 {{ summary.conflicts }}</span>
+            <template v-if="orderPill">
+              <span>建议可连续干净 {{ orderPill.cleanPrefix }}/{{ orderPill.total }}</span>
+              <span v-if="orderPill.improved">原顺序 {{ orderPill.baseline }}</span>
+              <el-radio-group v-if="orderMatches" v-model="orderView" size="small">
+                <el-radio-button value="best">建议顺序</el-radio-button>
+                <el-radio-button value="original">原顺序</el-radio-button>
+              </el-radio-group>
             </template>
-          </tbody>
-        </table>
+            <span class="summary-spacer" />
+            <el-button v-if="nextActionText" type="primary" :disabled="!canRun || loading" @click="nextMatrixAction">{{
+              nextActionText
+            }}</el-button>
+          </div>
+          <table class="grid">
+            <thead>
+              <tr>
+                <th class="corner">from \ into</th>
+                <th v-for="intoCol in resultIntos" :key="intoCol" class="mono">{{ intoCol }}</th>
+              </tr>
+            </thead>
+            <tbody>
+              <template v-for="(row, idx) in displayRows" :key="row.kind === 'divider' ? `d-${idx}` : row.from">
+                <tr v-if="row.kind === 'divider'">
+                  <td :colspan="resultIntos.length + 1" class="divider">{{ row.reason }}</td>
+                </tr>
+                <tr v-else>
+                  <th class="mono row-head">
+                    <span v-if="row.ord" class="ord">{{ row.ord }}</span>
+                    {{ row.from }}
+                  </th>
+                  <td v-for="col in row.cells" :key="col.into">
+                    <button
+                      v-if="col.cell"
+                      type="button"
+                      class="cell"
+                      :class="[
+                        `is-${col.cell.outcome}`,
+                        `is-stage-${session.stageOf(col.cell)}`,
+                        { active: isActive(col.cell) }
+                      ]"
+                      :title="cellTitle(col.cell)"
+                      @click="session.active = col.cell"
+                    >
+                      <GcIcon v-if="col.cell.outcome === 'clean'" name="check" :size="12" class="cell-ico" />
+                      <GcIcon v-else-if="col.cell.outcome === 'conflicts'" name="close" :size="12" class="cell-ico" />
+                      <GcIcon v-else-if="col.cell.outcome === 'unrelated'" name="minus" :size="12" class="cell-ico" />
+                      <span class="cell-text">{{ cellLabel(col.cell) }}</span>
+                    </button>
+                  </td>
+                </tr>
+              </template>
+            </tbody>
+          </table>
+        </div>
+        <aside v-if="active" class="detail">
+          <h3 class="mono">{{ active.from }} → {{ active.into }}</h3>
+          <p>{{ OUTCOME_TEXT[active.outcome] }}{{ active.error ? ` · ${active.error}` : '' }}</p>
+          <p v-if="active.tempBranch" class="tip">
+            临时分支 {{ active.tempBranch.name }} （{{ active.tempBranch.local ? '本地' : ''
+            }}{{ active.tempBranch.local && active.tempBranch.remote ? ' / ' : ''
+            }}{{ active.tempBranch.remote ? '远程' : '' }}）
+          </p>
+          <ul v-if="active.conflictPaths.length" class="paths">
+            <li v-for="p in active.conflictPaths" :key="p" class="mono">{{ p }}</li>
+          </ul>
+          <p v-else-if="active.outcome === 'clean'" class="hint">没有冲突文件</p>
+          <el-button
+            v-if="active.outcome === 'conflicts' || active.outcome === 'clean'"
+            type="primary"
+            @click="goPreview(active)"
+            >去预演</el-button
+          >
+          <el-button v-if="session.stageOf(active) === 'local'" :disabled="loading" @click="pushTemp(active)"
+            >推送临时分支</el-button
+          >
+          <el-button v-if="session.canCreateMr(active)" :disabled="loading" @click="requestMr(active)"
+            >申请 MR</el-button
+          >
+        </aside>
       </div>
-      <aside v-if="active" class="gc-glass pad detail">
-        <h3 class="mono">{{ active.from }} → {{ active.into }}</h3>
-        <p>{{ OUTCOME_TEXT[active.outcome] }}{{ active.error ? ` · ${active.error}` : '' }}</p>
-        <p v-if="active.tempBranch" class="tip">
-          临时分支 {{ active.tempBranch.name }} （{{ active.tempBranch.local ? '本地' : ''
-          }}{{ active.tempBranch.local && active.tempBranch.remote ? ' / ' : ''
-          }}{{ active.tempBranch.remote ? '远程' : '' }}）
-        </p>
-        <ul v-if="active.conflictPaths.length" class="paths">
-          <li v-for="p in active.conflictPaths" :key="p" class="mono">{{ p }}</li>
-        </ul>
-        <p v-else-if="active.outcome === 'clean'" class="hint">没有冲突文件</p>
-        <el-button
-          v-if="active.outcome === 'conflicts' || active.outcome === 'clean'"
-          type="primary"
-          @click="goPreview(active)"
-          >去预演</el-button
-        >
-        <el-button v-if="session.stageOf(active) === 'local'" :disabled="loading" @click="pushTemp(active)"
-          >推送临时分支</el-button
-        >
-        <el-button v-if="session.canCreateMr(active)" :disabled="loading" @click="requestMr(active)">申请 MR</el-button>
-      </aside>
     </div>
-  </div>
+  </section>
 </template>
 
 <style scoped>
@@ -390,15 +410,48 @@ function isActive(cell: MergeSurveyCell): boolean {
   overflow: hidden;
   display: flex;
   flex-direction: column;
-  gap: var(--gc-gap);
   flex: 1;
   min-height: 0;
+  background: var(--gc-card);
+  border: 1px solid var(--gc-line);
+  border-radius: var(--gc-radius);
 }
-.filter-card {
+/* 卡片框架（与设置页 set-card / 合并页同构） */
+.card-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 36px;
+  padding: 0 var(--gc-pad);
+  background: var(--gc-page);
+  border-bottom: 1px solid var(--gc-line);
+  color: var(--gc-text-2);
   flex: none;
 }
-.pad {
+.card-head h3 {
+  margin: 0;
+  font-size: var(--gc-fs-body);
+  font-weight: 600;
+  color: var(--gc-text);
+}
+.card-head .spacer {
+  flex: 1;
+}
+.card-head .legend {
+  margin-bottom: 0;
+}
+.set-body {
   padding: var(--gc-pad);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+}
+.set-body .chips,
+.set-body .tip {
+  margin-top: 0;
 }
 .filter-bar {
   display: flex;
@@ -416,7 +469,7 @@ function isActive(cell: MergeSurveyCell): boolean {
   align-items: center;
 }
 .field-label {
-  font-size: var(--gc-text);
+  font-size: var(--gc-fs-body);
   color: var(--el-text-color-secondary);
 }
 .chips {
@@ -428,17 +481,17 @@ function isActive(cell: MergeSurveyCell): boolean {
 }
 .chip-label {
   font-family: ui-monospace, monospace;
-  font-size: var(--gc-text);
+  font-size: var(--gc-fs-body);
   color: var(--el-text-color-secondary);
   margin-right: 4px;
 }
 .hint {
-  font-size: var(--gc-text);
+  font-size: var(--gc-fs-body);
   color: var(--el-text-color-placeholder);
 }
 .tip {
   margin: var(--gc-gap) 0 0;
-  font-size: var(--gc-text);
+  font-size: var(--gc-fs-body);
   color: var(--el-text-color-secondary);
 }
 .matrix-body {
@@ -459,7 +512,7 @@ function isActive(cell: MergeSurveyCell): boolean {
   align-items: center;
   gap: var(--gc-gap);
   margin-bottom: var(--gc-gap);
-  font-size: var(--gc-text);
+  font-size: var(--gc-fs-body);
   color: var(--el-text-color-secondary);
 }
 .summary-spacer {
@@ -467,15 +520,66 @@ function isActive(cell: MergeSurveyCell): boolean {
   min-width: 8px;
 }
 .ok {
-  color: var(--el-color-success);
+  color: var(--gc-green);
 }
 .bad {
-  color: var(--el-color-danger);
+  color: var(--gc-red);
+}
+/* 图例：结果色块 + 阶段色条 */
+.legend {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--gc-gap);
+  margin-bottom: var(--gc-gap);
+  font-size: var(--gc-fs-meta);
+  color: var(--gc-text-3);
+}
+.lg {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.lg .sw {
+  width: 10px;
+  height: 10px;
+  border-radius: 3px;
+  flex: none;
+}
+.lg .sw.is-clean {
+  background: var(--gc-matrix-clean);
+  box-shadow: inset 0 0 0 1px var(--gc-green);
+}
+.lg .sw.is-conflicts {
+  background: var(--gc-matrix-conflict);
+  box-shadow: inset 0 0 0 1px var(--gc-red);
+}
+.lg .sw.is-unrelated {
+  background: var(--gc-matrix-unrelated);
+  box-shadow: inset 0 0 0 1px var(--gc-amber);
+}
+.lg .sw.is-same {
+  background: var(--gc-matrix-same);
+  box-shadow: inset 0 0 0 1px var(--gc-line-strong);
+}
+.lg .sw.is-stage-local {
+  background: var(--gc-amber);
+}
+.lg .sw.is-stage-resolved {
+  background: var(--gc-green);
+}
+.lg .sw.is-stage-page {
+  background: var(--gc-accent);
+}
+.lg-sep {
+  width: 1px;
+  height: 12px;
+  background: var(--gc-line);
 }
 .grid {
   border-collapse: separate;
   border-spacing: 6px;
-  font-size: var(--gc-text);
+  font-size: var(--gc-fs-body);
   width: 100%;
 }
 .grid th,
@@ -496,72 +600,91 @@ function isActive(cell: MergeSurveyCell): boolean {
   display: inline-block;
   min-width: 1.2em;
   margin-right: 4px;
-  color: var(--el-color-primary);
+  color: var(--gc-accent);
 }
 .divider {
   background: var(--el-fill-color);
-  color: var(--el-color-warning);
-  font-size: var(--gc-text);
+  color: var(--gc-amber);
+  font-size: var(--gc-fs-body);
   text-align: center;
 }
 .cell {
-  display: block;
+  display: flex;
+  align-items: center;
+  gap: 6px;
   width: 100%;
   min-width: 72px;
-  min-height: var(--gc-line);
+  min-height: var(--gc-row-lg);
   padding: 0 var(--gc-gap);
   border: 0;
   cursor: pointer;
   font: inherit;
-  font-size: var(--gc-text);
+  font-size: var(--gc-fs-body);
   text-align: left;
   border-radius: var(--gc-radius);
-  color: var(--el-text-color-primary);
+  color: var(--gc-text);
+}
+.cell .cell-ico {
+  flex: none;
+}
+.cell .cell-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .cell.active {
-  outline: 1px solid var(--el-color-primary);
+  outline: 1px solid var(--gc-accent);
 }
 .cell.is-clean {
   background: var(--gc-matrix-clean);
+  color: var(--gc-green);
 }
 .cell.is-conflicts {
   background: var(--gc-matrix-conflict);
+  color: var(--gc-red);
 }
 .cell.is-unrelated {
   background: var(--gc-matrix-unrelated);
+  color: var(--gc-amber);
 }
 .cell.is-same {
   background: var(--gc-matrix-same);
+  color: var(--gc-text-3);
 }
 .cell.is-error {
   background: var(--gc-matrix-error);
+  color: var(--gc-text-2);
 }
 .stale-alert {
   margin-bottom: var(--gc-gap);
 }
 .cell.is-stage-local {
-  box-shadow: inset 2px 0 0 var(--el-color-warning);
+  box-shadow: inset 2px 0 0 var(--gc-amber);
 }
 .cell.is-stage-resolved,
 .cell.is-stage-mr {
-  box-shadow: inset 2px 0 0 var(--el-color-success);
+  box-shadow: inset 2px 0 0 var(--gc-green);
 }
 .cell.is-stage-page {
-  box-shadow: inset 2px 0 0 var(--el-color-primary);
+  box-shadow: inset 2px 0 0 var(--gc-accent);
 }
 .detail {
   width: 280px;
   flex: none;
   overflow: auto;
+  padding: var(--gc-gap);
+  background: var(--gc-page);
+  border: 1px solid var(--gc-line-weak);
+  border-radius: var(--gc-radius);
 }
 .detail h3 {
   margin: 0 0 var(--gc-gap);
-  font-size: var(--gc-text);
+  font-size: var(--gc-fs-body);
   word-break: break-all;
 }
 .detail p {
   margin: 0 0 var(--gc-gap);
-  font-size: var(--gc-text);
+  font-size: var(--gc-fs-body);
   color: var(--el-text-color-secondary);
 }
 .paths {

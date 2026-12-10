@@ -12,7 +12,10 @@ import type {
   DiffResult,
   GraphData,
   HealthInfo,
+  ServiceUpdateInfo,
   JobProgressPayload,
+  ChatConversationSummary,
+  ChatLogMessage,
   LogEntry,
   MrSettings,
   MrTemplate,
@@ -36,6 +39,7 @@ import type {
   PrepareMrResult,
   ConflictBlameResult
 } from './types';
+import { readChatByteStream, type ChatEvent } from '@/components/chat/events';
 
 /** 后端 DiffResult 把 +/- 放在 stats 里，前端类型是平铺字段 */
 type DiffPayload = DiffResult & { stats?: { insertions?: number; deletions?: number } };
@@ -302,6 +306,10 @@ export function mergeOrder(
   return request('GET', `/api/repos/${id}/merge/order?${q.toString()}`);
 }
 
+export function openCliLogin(which: 'gh' | 'glab'): Promise<{ ok: true }> {
+  return request('POST', '/api/settings/cli-login', { which });
+}
+
 export function mrPrepare(
   id: number,
   opts: { into: string; from: string; remote?: string; sourceBranch?: string }
@@ -431,16 +439,38 @@ export function getHealth(): Promise<HealthInfo> {
   return request('GET', '/api/health');
 }
 
+export function getServiceUpdate(): Promise<ServiceUpdateInfo> {
+  return request('GET', '/api/service-update');
+}
+
+/** 204 无正文。force 仅在用户已确认要中断进行中的任务时传递。 */
+export async function shutdownService(opts?: { force?: boolean }): Promise<void> {
+  const secret = await loadSecret();
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (secret) headers['X-Git-Cockpit-Secret'] = secret;
+  let res: Response;
+  try {
+    res = await fetch('/api/shutdown', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ force: Boolean(opts?.force) })
+    });
+  } catch (err) {
+    throw new ApiError(`无法连接后端服务（/api/shutdown）：${err instanceof Error ? err.message : String(err)}`, 0);
+  }
+  if (res.status === 204) return;
+  let message = res.statusText || `HTTP ${res.status}`;
+  try {
+    const data = (await res.json()) as { error?: string };
+    if (typeof data.error === 'string' && data.error) message = data.error;
+  } catch {
+    /* 非 JSON */
+  }
+  throw new ApiError(message, res.status);
+}
+
 export interface ChatSseHandlers {
-  onDelta?: (text: string) => void;
-  onConfirm?: (payload: {
-    token: string;
-    tool: string;
-    preview: { command: string; affectedFiles: string[]; args?: string[]; note?: string };
-  }) => void;
-  onTool?: (payload: { tool: string; success: boolean }) => void;
-  onError?: (message: string) => void;
-  onDone?: () => void;
+  onEvent?: (event: ChatEvent) => void;
 }
 
 export async function streamChat(
@@ -470,49 +500,38 @@ export async function streamChat(
     }
     throw new Error(msg);
   }
-  const reader = res.body?.getReader();
-  if (!reader) throw new Error('无法读取对话流');
-  const decoder = new TextDecoder();
-  let buf = '';
-  let event = 'message';
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buf += decoder.decode(value, { stream: true });
-    const parts = buf.split('\n');
-    buf = parts.pop() ?? '';
-    for (const line of parts) {
-      if (line.startsWith('event:')) {
-        event = line.slice(6).trim();
-        continue;
-      }
-      if (line.startsWith('data:')) {
-        const raw = line.slice(5).trim();
-        if (!raw) continue;
-        let data: unknown = raw;
-        try {
-          data = JSON.parse(raw);
-        } catch {
-          /* keep string */
-        }
-        if (event === 'delta' && data && typeof data === 'object' && 'text' in data) {
-          handlers.onDelta?.(String((data as { text: string }).text));
-        } else if (event === 'confirm' && data && typeof data === 'object') {
-          handlers.onConfirm?.(
-            data as { token: string; tool: string; preview: { command: string; affectedFiles: string[] } }
-          );
-        } else if (event === 'tool' && data && typeof data === 'object') {
-          handlers.onTool?.(data as { tool: string; success: boolean });
-        } else if (event === 'error' && data && typeof data === 'object' && 'error' in data) {
-          handlers.onError?.(String((data as { error: string }).error));
-        } else if (event === 'done') {
-          handlers.onDone?.();
-        }
-        event = 'message';
-      }
-    }
+  if (!res.body) throw new Error('无法读取对话流');
+  await readChatByteStream(res.body, (event) => handlers.onEvent?.(event));
+}
+
+export function listChatConversations(
+  opts: { repoPath?: string; limit?: number } = {}
+): Promise<{ conversations: ChatConversationSummary[] }> {
+  const q = new URLSearchParams();
+  if (opts.repoPath) q.set('repoPath', opts.repoPath);
+  if (opts.limit) q.set('limit', String(opts.limit));
+  const qs = q.toString();
+  return request('GET', `/api/chat/conversations${qs ? `?${qs}` : ''}`);
+}
+
+export function getChatConversation(
+  id: string
+): Promise<{ conversation: ChatConversationSummary; messages: ChatLogMessage[] }> {
+  return request('GET', `/api/chat/conversations/${encodeURIComponent(id)}`);
+}
+
+export function deleteChatConversation(id: string): Promise<{ ok: boolean }> {
+  return request('DELETE', `/api/chat/conversations/${encodeURIComponent(id)}`);
+}
+
+export function appendChatMessages(
+  id: string,
+  body: {
+    repoPath: string;
+    messages: Array<{ role: ChatLogMessage['role']; text: string; tool?: string | null; success?: boolean | null }>;
   }
-  handlers.onDone?.();
+): Promise<{ conversation: ChatConversationSummary }> {
+  return request('POST', `/api/chat/conversations/${encodeURIComponent(id)}/messages`, body);
 }
 
 export function confirmChat(

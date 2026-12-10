@@ -1,12 +1,15 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, ref, watch } from 'vue';
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
 import { useRouter } from 'vue-router';
 import { ElMessage } from 'element-plus';
 import { useReposStore } from '@/stores/repos';
 import { useSettingsStore } from '@/stores/settings';
+import { repoLeaf, sameRepoPath, useChatStore } from '@/stores/chat';
 import * as api from '@/api/client';
 import MessageList from '@/components/chat/MessageList.vue';
 import ConfirmBar from '@/components/chat/ConfirmBar.vue';
+import { readChatByteStream, type ChatEvent } from '@/components/chat/events';
+import { isMockConfirmToken, mockChatBody } from '@/components/chat/mockReplies';
 import type { ChatLine, PendingConfirm } from '@/components/chat/types';
 
 const props = defineProps<{
@@ -14,10 +17,12 @@ const props = defineProps<{
 }>();
 const emit = defineEmits<{
   leave: [];
+  phase: [phase: 'idle' | 'streaming' | 'confirm' | 'error'];
 }>();
 
 const repos = useReposStore();
 const settings = useSettingsStore();
+const chat = useChatStore();
 const router = useRouter();
 
 function leaveTo(path: string, query?: Record<string, string>): void {
@@ -26,32 +31,92 @@ function leaveTo(path: string, query?: Record<string, string>): void {
 }
 
 const input = ref('');
-const streaming = ref(false);
-const confirming = ref(false);
-const lines = ref<ChatLine[]>([]);
-const pending = ref<PendingConfirm[]>([]);
-let seq = 0;
+const errorHold = ref(false);
+let errorPending = false;
+let errorTimer = 0;
 const listEl = ref<HTMLElement | null>(null);
 
-const repoPath = computed(() => repos.currentPath);
-const canSend = computed(() =>
-  Boolean(repoPath.value && settings.llm?.tokenSet && repos.healthOk && input.value.trim() && !streaming.value)
-);
-
-function sessionIdFor(path: string): string {
-  const key = `gc-chat-session:${path}`;
-  let id = sessionStorage.getItem(key);
-  if (!id) {
-    id = crypto.randomUUID();
-    sessionStorage.setItem(key, id);
+const mockPreview = computed(() => !settings.llm?.tokenSet);
+const repoOpen = computed(() => repos.repos.some((r) => chat.repoPath && sameRepoPath(r.path, chat.repoPath)));
+const repoChoices = computed(() => {
+  const paths = repos.repos.map((r) => r.path);
+  const rows = repos.repos.map((r) => ({ path: r.path, label: choiceLabel(r.path, paths) }));
+  if (chat.repoPath && !rows.some((r) => sameRepoPath(r.path, chat.repoPath!))) {
+    rows.unshift({ path: chat.repoPath, label: repoLeaf(chat.repoPath) });
   }
-  return id;
+  return rows;
+});
+const selectedPath = computed(() => {
+  if (!chat.repoPath) return '';
+  return repoChoices.value.find((r) => sameRepoPath(r.path, chat.repoPath!))?.path ?? chat.repoPath;
+});
+const canSend = computed(() => Boolean(repoOpen.value && repos.healthOk && input.value.trim() && !chat.streaming));
+const chatPhase = computed(() => {
+  if (chat.pending.length) return 'confirm' as const;
+  if (chat.streaming) return 'streaming' as const;
+  if (errorHold.value) return 'error' as const;
+  return 'idle' as const;
+});
+
+watch(chatPhase, (phase) => emit('phase', phase), { immediate: true });
+
+function noteStreamError(): void {
+  errorPending = true;
 }
 
-function push(role: ChatLine['role'], text: string, extra?: Partial<ChatLine>): ChatLine {
-  const row: ChatLine = { id: ++seq, role, text, ...extra };
-  lines.value.push(row);
-  return row;
+watch(
+  () => chat.streaming,
+  (on) => {
+    if (on || !errorPending) return;
+    errorPending = false;
+    errorHold.value = true;
+    window.clearTimeout(errorTimer);
+    errorTimer = window.setTimeout(() => {
+      errorHold.value = false;
+    }, 1200);
+  }
+);
+
+watch(
+  () => chat.repoPath,
+  (next, prev) => {
+    if (!prev || !next || sameRepoPath(prev, next)) return;
+    input.value = '';
+  }
+);
+
+watch(
+  () => [repos.healthOk, repos.currentPath] as const,
+  () => {
+    if (repos.healthOk !== true) return;
+    void chat.boot(repos.currentPath).then((err) => {
+      if (err) ElMessage.error(err);
+    });
+  },
+  { immediate: true }
+);
+
+function choiceLabel(path: string, all: string[]): string {
+  const leaf = repoLeaf(path);
+  if (all.filter((p) => repoLeaf(p) === leaf).length < 2) return leaf;
+  const parts = path.replace(/\\/g, '/').split('/').filter(Boolean);
+  return parts.slice(-2).join('/') || leaf;
+}
+
+async function onPick(path: string | number | boolean): Promise<void> {
+  if (typeof path !== 'string' || !path) return;
+  const err = await chat.selectRepo(path);
+  if (err) ElMessage.error(err);
+}
+
+async function onNew(): Promise<void> {
+  const err = await chat.startBlank();
+  if (err) ElMessage.error(err);
+}
+
+async function saveTurn(): Promise<void> {
+  const err = await chat.flush();
+  if (err) ElMessage.error(err);
 }
 
 async function scrollBottom(): Promise<void> {
@@ -59,113 +124,142 @@ async function scrollBottom(): Promise<void> {
   if (listEl.value) listEl.value.scrollTop = listEl.value.scrollHeight;
 }
 
-watch(repoPath, (_next, prev) => {
-  lines.value = [];
-  pending.value = [];
-  seq = 0;
-  if (prev) sessionStorage.removeItem(`gc-chat-session:${prev}`);
-});
-
 async function send(): Promise<void> {
   const text = input.value.trim();
-  const path = repoPath.value;
-  if (!text || !path || streaming.value) return;
-  if (!settings.llm?.tokenSet) {
-    ElMessage.warning('请先在设置「模型」填写 API Key');
-    return;
+  const path = chat.repoPath;
+  if (!text || !path || chat.streaming || !repoOpen.value) return;
+  if (!chat.conversationId) {
+    const err = await chat.startBlank();
+    if (err) {
+      ElMessage.error(err);
+      return;
+    }
   }
+  const sessionId = chat.conversationId;
+  if (!sessionId) return;
   input.value = '';
-  push('user', text);
-  const assistant = push('assistant', '');
-  streaming.value = true;
+  chat.pushLine({ role: 'user', text });
+  const assistant = chat.pushLine({ role: 'assistant', text: '' });
+  chat.streaming = true;
   await scrollBottom();
-  const history = lines.value
-    .filter((l) => l.role === 'user' || (l.role === 'assistant' && l.text.trim()))
-    .map((l) => ({ role: l.role as 'user' | 'assistant', content: l.text }));
   try {
-    await api.streamChat(
-      { messages: history, repoPath: path, sessionId: sessionIdFor(path) },
-      {
-        onDelta: (t) => {
-          assistant.text += t;
-          void scrollBottom();
-        },
-        onConfirm: (p) => {
-          pending.value.push({
-            token: p.token,
-            tool: p.tool,
-            command: p.preview.command,
-            affectedFiles: p.preview.affectedFiles ?? [],
-            note: p.preview.note
-          });
-        },
-        onTool: (p) => {
-          push('tool', '', { tool: p.tool, success: p.success });
-          void scrollBottom();
-        },
-        onError: (msg) => {
-          if (!assistant.text) assistant.text = msg;
-          else assistant.text += `\n${msg}`;
-        }
-      }
-    );
+    const onEvent = (event: ChatEvent) => {
+      applyEvent(assistant, event);
+      void scrollBottom();
+    };
+    if (mockPreview.value) {
+      await readChatByteStream(mockChatBody(), onEvent);
+    } else {
+      const history = chat.lines
+        .filter((l) => l.role === 'user' || (l.role === 'assistant' && l.text.trim()))
+        .map((l) => ({ role: l.role as 'user' | 'assistant', content: l.text }));
+      await api.streamChat({ messages: history, repoPath: path, sessionId }, { onEvent });
+    }
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    if (!assistant.text) assistant.text = msg;
+    const row = chat.lines.find((l) => l.id === assistant.id);
+    if (row && !row.text) row.text = msg;
+    noteStreamError();
     ElMessage.error(msg);
   } finally {
-    streaming.value = false;
+    chat.streaming = false;
+    await saveTurn();
     await scrollBottom();
   }
 }
 
+function applyEvent(assistant: ChatLine, event: ChatEvent): void {
+  const row = chat.lines.find((l) => l.id === assistant.id) ?? assistant;
+  if (event.type === 'delta') row.text += event.text;
+  else if (event.type === 'confirm') {
+    chat.pending.push({
+      token: event.token,
+      tool: event.tool,
+      command: event.preview.command,
+      affectedFiles: event.preview.affectedFiles ?? [],
+      note: event.preview.note
+    });
+  } else if (event.type === 'tool') {
+    chat.pushLine({ role: 'tool', text: '', tool: event.tool, success: event.success });
+  } else if (event.type === 'error') {
+    noteStreamError();
+    if (!row.text) row.text = event.error;
+    else row.text += `\n${event.error}`;
+  }
+}
+
 async function confirmOne(item: PendingConfirm): Promise<void> {
-  confirming.value = true;
+  chat.confirming = true;
   try {
-    const res = await api.confirmChat(item.token);
-    pending.value = pending.value.filter((p) => p.token !== item.token);
-    if (!res.ok) {
-      ElMessage.error(res.error || '确认失败');
-      push('system', res.error || '确认失败，请重新让模型预览');
+    if (isMockConfirmToken(item.token)) {
+      chat.pending = chat.pending.filter((p) => p.token !== item.token);
+      chat.pushLine({ role: 'system', text: `本地预览：未执行 ${item.tool}：${item.command}` });
       return;
     }
-    push('system', `已执行 ${res.tool}：${item.command}`);
+    const res = await api.confirmChat(item.token);
+    chat.pending = chat.pending.filter((p) => p.token !== item.token);
+    if (!res.ok) {
+      ElMessage.error(res.error || '确认失败');
+      chat.pushLine({ role: 'system', text: res.error || '确认失败，请重新让模型预览' });
+      return;
+    }
+    chat.pushLine({ role: 'system', text: `已执行 ${res.tool}：${item.command}` });
   } catch (err) {
     ElMessage.error(err instanceof Error ? err.message : String(err));
   } finally {
-    confirming.value = false;
+    chat.confirming = false;
+    await saveTurn();
   }
 }
 
 async function cancelOne(item: PendingConfirm): Promise<void> {
-  confirming.value = true;
+  chat.confirming = true;
   try {
+    if (isMockConfirmToken(item.token)) {
+      chat.pending = chat.pending.filter((p) => p.token !== item.token);
+      chat.pushLine({ role: 'system', text: `已取消 ${item.tool}` });
+      return;
+    }
     const res = await api.confirmChat(item.token, { cancel: true });
-    pending.value = pending.value.filter((p) => p.token !== item.token);
+    chat.pending = chat.pending.filter((p) => p.token !== item.token);
     if (!res.ok) {
       ElMessage.error(res.error || '取消失败');
       return;
     }
-    push('system', `已取消 ${item.tool}`);
+    chat.pushLine({ role: 'system', text: `已取消 ${item.tool}` });
   } catch (err) {
     ElMessage.error(err instanceof Error ? err.message : String(err));
   } finally {
-    confirming.value = false;
+    chat.confirming = false;
+    await saveTurn();
   }
 }
 
 onMounted(() => {
   void settings.load(repos.currentId).catch(() => undefined);
 });
+
+onUnmounted(() => {
+  window.clearTimeout(errorTimer);
+});
 </script>
 
 <template>
   <div class="page chat-page" :class="{ embedded: props.embedded }">
     <h2 v-if="!props.embedded" class="page-title">聊天</h2>
-    <p class="page-lead">
-      当前仓：<span class="mono">{{ repoPath || '未选择' }}</span>
-      。打开/克隆请走工作台，写入同一份仓库列表。第一期只能看改动并暂存/提交；推送和合并请用其它页。
-    </p>
+    <div class="chat-bar">
+      <el-select
+        :model-value="selectedPath"
+        class="repo-select"
+        placeholder="选择仓库"
+        :disabled="chat.busy || repoChoices.length === 0"
+        @change="onPick"
+      >
+        <el-option v-for="row in repoChoices" :key="row.path" :label="row.label" :value="row.path" />
+      </el-select>
+      <el-button :disabled="chat.busy || !chat.repoPath" @click="onNew">新对话</el-button>
+    </div>
+    <p class="page-lead">在这里看改动、暂存和提交。推送和合并用其它页。换仓库只影响这段聊天。</p>
     <el-alert
       v-if="!repos.healthOk"
       title="后端离线。请先启动 git-cockpit start，或用桌面应用拉起 daemon。"
@@ -175,18 +269,28 @@ onMounted(() => {
       class="mb"
     />
     <el-alert
-      v-else-if="!settings.llm?.tokenSet"
-      title="尚未配置模型 API Key"
-      type="warning"
+      v-else-if="mockPreview"
+      title="本地预览，未连接模型。回复来自内置样本，确认不会写入仓库。对话仍会记入对话记录。"
+      type="info"
       :closable="false"
       show-icon
       class="mb"
     >
-      <el-button link type="primary" @click="leaveTo('/settings', { tab: 'llm' })">去设置</el-button>
+      <el-button link type="primary" @click="leaveTo('/settings', { tab: 'llm' })">去配置模型</el-button>
     </el-alert>
     <el-alert
-      v-else-if="!repoPath"
-      title="请先在工作台打开并选择仓库"
+      v-if="repos.healthOk && !chat.repoPath"
+      title="请先在上方选择仓库。列表来自工作台已打开的仓库。"
+      type="info"
+      :closable="false"
+      show-icon
+      class="mb"
+    >
+      <el-button link type="primary" @click="leaveTo('/dashboard')">去工作台</el-button>
+    </el-alert>
+    <el-alert
+      v-else-if="repos.healthOk && chat.repoPath && !repoOpen"
+      title="该仓库已从工作台关闭。记录可以查看，重新打开后才能继续发送。"
       type="info"
       :closable="false"
       show-icon
@@ -195,22 +299,22 @@ onMounted(() => {
       <el-button link type="primary" @click="leaveTo('/dashboard')">去工作台</el-button>
     </el-alert>
 
-    <div ref="listEl" class="chat-list gc-glass">
-      <MessageList :lines="lines" :streaming="streaming" />
+    <div ref="listEl" class="chat-list gc-card">
+      <MessageList :lines="chat.lines" :streaming="chat.streaming" />
     </div>
 
-    <div class="dock-stack" :class="{ pending: pending.length }">
-      <ConfirmBar :items="pending" :confirming="confirming" @confirm="confirmOne" @cancel="cancelOne" />
+    <div class="dock-stack" :class="{ pending: chat.pending.length }">
+      <ConfirmBar :items="chat.pending" :confirming="chat.confirming" @confirm="confirmOne" @cancel="cancelOne" />
       <div class="composer">
         <el-input
           v-model="input"
           type="textarea"
           :rows="3"
-          :disabled="streaming || !repoPath || !settings.llm?.tokenSet || !repos.healthOk"
+          :disabled="chat.streaming || !repoOpen || !repos.healthOk"
           placeholder="例如：看看改了什么，帮我提交"
           @keydown.enter.exact.prevent="send"
         />
-        <el-button type="primary" :disabled="!canSend" :loading="streaming" @click="send">发送</el-button>
+        <el-button type="primary" :disabled="!canSend" :loading="chat.streaming" @click="send">发送</el-button>
       </div>
     </div>
   </div>
@@ -222,10 +326,21 @@ onMounted(() => {
   flex-direction: column;
   min-height: 0;
 }
+.chat-bar {
+  flex: none;
+  display: flex;
+  gap: var(--gc-gap);
+  align-items: center;
+  margin-bottom: var(--gc-gap);
+}
+.repo-select {
+  flex: 1;
+  min-width: 0;
+}
 .page-lead {
   flex: none;
   margin: 0 0 var(--gc-gap);
-  font-size: var(--gc-text);
+  font-size: var(--gc-fs-body);
   color: var(--el-text-color-secondary);
 }
 .chat-list {
@@ -243,17 +358,19 @@ onMounted(() => {
 .dock-stack :deep(.confirm-bar) {
   margin-top: 0;
 }
-.dock-stack :deep(.confirm-card) {
+/* 干跑条与 composer 连体：干跑条下缘收直、composer 上缘无边框 */
+.dock-stack :deep(.dryrun) {
   border-bottom-left-radius: 0;
   border-bottom-right-radius: 0;
+  border-bottom-color: transparent;
 }
 .dock-stack.pending .composer {
   margin-top: 0;
   padding: var(--gc-gap);
-  border: 1px solid var(--el-color-warning);
+  border: 1px solid var(--gc-line);
   border-top: 0;
   border-radius: 0 0 var(--gc-radius) var(--gc-radius);
-  background: var(--el-bg-color);
+  background: var(--gc-card);
 }
 .composer {
   flex: none;

@@ -4,9 +4,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { defineConfig } from 'vite';
 import vue from '@vitejs/plugin-vue';
+import Components from 'unplugin-vue-components/vite';
+import { ElementPlusResolver } from 'unplugin-vue-components/resolvers';
 import type { ProxyOptions } from 'vite';
 
-const backendPort = process.env.GIT_COCKPIT_PORT ?? '3000';
+const backendPort = process.env.GIT_COCKPIT_PORT ?? '3010';
 const backendHost = process.env.GIT_COCKPIT_HOST ?? '127.0.0.1';
 
 function localSecret(): string {
@@ -30,8 +32,15 @@ const injectSecret: ProxyOptions['configure'] = (proxy) => {
 };
 
 // https://vite.dev/config/
-export default defineConfig({
-  plugins: [vue()],
+export default defineConfig(({ command }) => ({
+  plugins: [
+    vue(),
+    Components({
+      // 生产构建不改写 src，否则发布前的 vite build 会弄脏工作区，pnpm publish 报 GIT_UNCLEAN
+      dts: command === 'serve' ? 'src/components.d.ts' : false,
+      resolvers: [ElementPlusResolver({ importStyle: 'css' })]
+    })
+  ],
   resolve: {
     alias: {
       '@': fileURLToPath(new URL('./src', import.meta.url))
@@ -62,10 +71,9 @@ export default defineConfig({
     rollupOptions: {
       output: {
         manualChunks: {
-          vue: ['vue', 'vue-router', 'pinia'],
-          'element-plus': ['element-plus']
+          vue: ['vue', 'vue-router', 'pinia']
         }
       }
     }
   }
-});
+}));

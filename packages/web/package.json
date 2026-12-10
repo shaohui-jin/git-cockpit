@@ -1,6 +1,6 @@
 {
   "name": "@shaohui_jin/git-cockpit-web",
-  "version": "0.1.25",
+  "version": "0.1.34",
   "private": true,
   "type": "module",
   "description": "Git Cockpit Web 前端：工作台、状态/合并/任务/日志/设置视图",
@@ -8,6 +8,7 @@
     "dev": "vite",
     "start": "vite",
     "build": "vite build",
+    "build:keep": "vite build --emptyOutDir false",
     "preview": "vite preview",
     "typecheck": "vue-tsc --noEmit -p tsconfig.json"
   },
@@ -18,6 +19,7 @@
     "dompurify": "^3.4.15",
     "element-plus": "^2.9.3",
     "marked": "^18.0.13",
+    "mermaid": "^12.0.0",
     "pinia": "^3.0.1",
     "vue": "^3.5.13",
     "vue-router": "^4.5.0"
@@ -26,6 +28,7 @@
     "@types/node": "^24.0.0",
     "@vitejs/plugin-vue": "^5.2.1",
     "typescript": "^5.7.2",
+    "unplugin-vue-components": "^32.1.0",
     "vite": "^6.2.0",
     "vue-tsc": "^2.2.0"
   }

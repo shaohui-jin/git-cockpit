@@ -29,6 +29,7 @@ import {
   normalizeRepoMethodKey,
   parseMrTemplateMarkdown,
   pickRemoteName,
+  openCliLogin,
   probeAllMrCli,
   readCliAuthToken,
   renderMrTemplate,
@@ -55,6 +56,7 @@ import { TOOL_DEF_MAP, toolSummaries } from './tools/index.ts';
 import { registerApiDocs } from './openapi.ts';
 import { registerChatRoutes } from './chat/chatRoute.ts';
 import { version } from '../package.json';
+import { readServiceUpdate } from './serviceUpdate.ts';
 
 export interface WebServerHandle {
   app: FastifyInstance;
@@ -161,6 +163,8 @@ export async function createWebServer(
     uptimeMs: process.uptime() * 1000
   }));
 
+  app.get('/api/service-update', async () => readServiceUpdate(version));
+
   app.get('/api/bootstrap', async (req, reply) => {
     if (req.headers.origin) {
       return reply.code(403).send({ error: 'bootstrap 不给跨站页面' });
@@ -168,17 +172,32 @@ export async function createWebServer(
     return { secret: runtime.config.auth.localSecret };
   });
 
-  app.post('/api/shutdown', async (_req, reply) => {
-    if (jobs.list().some((j) => j.status === 'running')) {
+  app.post<{ Body: { force?: boolean } }>('/api/shutdown', async (req, reply) => {
+    const force = req.body?.force === true;
+    if (!force && jobs.list().some((j) => j.status === 'running')) {
       return reply.code(409).send({ error: '有任务进行中，请先等待结束' });
     }
     await reply.code(204).send();
     setImmediate(() => {
-      void (async () => {
-        mcpHttp.dispose();
-        await app.close();
-        disposeRuntime(runtime);
+      const finish = () => {
         if (!process.env.VITEST) process.exit(0);
+      };
+      // 长连接（页面事件流）会让 close 一直等。先掐掉连接，超时仍退出，避免进程占着安装目录。
+      const timer = setTimeout(finish, 2000);
+      if (typeof timer.unref === 'function') timer.unref();
+      void (async () => {
+        try {
+          mcpHttp.dispose();
+          const server = app.server;
+          if (server && typeof server.closeAllConnections === 'function') server.closeAllConnections();
+          await app.close();
+          disposeRuntime(runtime);
+        } catch {
+          /* 连接已断时 close 可能抛，仍然退出 */
+        } finally {
+          clearTimeout(timer);
+          finish();
+        }
       })();
     });
   });
@@ -191,6 +210,33 @@ export async function createWebServer(
     const job = jobs.get(req.params.id);
     if (!job) return reply.code(404).send({ error: '任务不存在' });
     return { job: jobs.detail(job) };
+  });
+
+  app.post<{ Body: { version?: string; latest?: string } }>('/api/jobs/desktop-download', async (req, reply) => {
+    const current = req.body?.version?.trim() ?? '';
+    const latest = req.body?.latest?.trim() ?? '';
+    if (!current || !latest) {
+      return reply.code(400).send({ error: '需要 version 与 latest' } as never);
+    }
+    const job = jobs.beginDesktopDownload({ version: current, latest });
+    return { job: jobs.summary(job) };
+  });
+
+  app.post<{
+    Params: { id: string };
+    Body: { phase?: 'ready' | 'error'; percent?: number; error?: string };
+  }>('/api/jobs/:id/desktop-progress', async (req, reply) => {
+    try {
+      const job = jobs.reportDesktopDownload(req.params.id, {
+        phase: req.body?.phase,
+        percent: req.body?.percent,
+        error: req.body?.error
+      });
+      return { job: jobs.summary(job) };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return reply.code(msg === '任务不存在' ? 404 : 400).send({ error: msg } as never);
+    }
   });
 
   app.post<{ Params: { id: string } }>('/api/jobs/:id/cancel', async (req, reply) => {
@@ -683,6 +729,14 @@ export async function createWebServer(
       return { preview: renderMrTemplate(template, req.body?.values ?? {}) };
     }
   );
+
+  app.post<{ Body: { which?: string } }>('/api/settings/cli-login', async (req, reply) => {
+    const which = req.body?.which;
+    if (which !== 'gh' && which !== 'glab') return reply.code(400).send({ error: 'which 只能是 gh 或 glab' });
+    const opened = openCliLogin(which);
+    if (!opened.ok) return reply.code(400).send({ error: opened.error });
+    return { ok: true };
+  });
 
   app.get<{ Querystring: { repoId?: string; validateToken?: string } }>('/api/settings', async (req) => {
     const repoId = req.query.repoId ? Number(req.query.repoId) : undefined;

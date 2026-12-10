@@ -1,12 +1,13 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue';
+import { computed, defineAsyncComponent, onMounted, ref, watch } from 'vue';
 import { ElMessage } from 'element-plus';
 import * as api from '@/api/client';
 import { useReposStore } from '@/stores/repos';
 import { useBranchesStore } from '@/stores/branches';
-import DiffViewer from '@/components/DiffViewer.vue';
 import BranchTreeSelect from '@/components/BranchTreeSelect.vue';
 import type { CommitInfo, DiffResult } from '@/api/types';
+
+const DiffViewer = defineAsyncComponent(() => import('@/components/DiffViewer.vue'));
 
 const repos = useReposStore();
 const branchStore = useBranchesStore();
@@ -96,7 +97,7 @@ defineExpose({ refresh: loadLog, loading });
   <div class="pane">
     <el-alert v-if="loadError" :title="loadError" type="error" :closable="false" show-icon class="mb" />
 
-    <div class="bar gc-glass">
+    <div class="bar gc-card">
       <el-radio-group v-model="mode">
         <el-radio-button value="head">当前分支（{{ currentBranch }}）</el-radio-button>
         <el-radio-button value="all">全部分支</el-radio-button>
@@ -118,11 +119,11 @@ defineExpose({ refresh: loadLog, loading });
       <el-button :loading="loading" @click="loadLog">刷新</el-button>
     </div>
 
-    <div v-if="!loading && commits.length === 0" class="empty gc-glass">
+    <div v-if="!loading && commits.length === 0" class="empty gc-card">
       <strong>暂无提交记录</strong>
       <p>换范围、清路径过滤，或先在工作区提交。</p>
     </div>
-    <div v-else class="table gc-glass" v-loading="loading">
+    <div v-else class="table gc-card" v-loading="loading">
       <div class="th">
         <span>提交</span>
         <span>信息</span>
@@ -148,7 +149,7 @@ defineExpose({ refresh: loadLog, loading });
       </div>
     </div>
 
-    <el-drawer v-model="showVisible" size="60%" destroy-on-close>
+    <el-drawer v-model="showVisible" size="60%" destroy-on-close :close-on-click-modal="false">
       <template #header>
         <div v-if="showCommit" class="commit-title">
           <span class="commit-subject" :title="showCommit.subject">{{ showCommit.subject }}</span>
@@ -233,9 +234,9 @@ defineExpose({ refresh: loadLog, loading });
   grid-template-columns: 90px minmax(200px, 1.4fr) 140px 170px;
   gap: var(--gc-gap);
   padding: 0 var(--gc-pad);
-  min-height: var(--gc-line);
+  min-height: var(--gc-row-lg);
   align-items: center;
-  font-size: var(--gc-text);
+  font-size: var(--gc-fs-body);
 }
 .th {
   position: sticky;
@@ -254,7 +255,7 @@ defineExpose({ refresh: loadLog, loading });
 }
 .tr:hover,
 .tr.on {
-  background: color-mix(in srgb, var(--el-color-primary) 10%, transparent);
+  background: var(--gc-accent-weak);
 }
 .tr span,
 .tr .mono {
@@ -281,7 +282,7 @@ defineExpose({ refresh: loadLog, loading });
 }
 .empty p {
   margin: 0;
-  font-size: var(--gc-text);
+  font-size: var(--gc-fs-body);
 }
 .commit-title {
   display: flex;
@@ -289,7 +290,7 @@ defineExpose({ refresh: loadLog, loading });
   gap: var(--gc-gap);
   min-width: 0;
   flex: 1;
-  height: var(--gc-line);
+  height: var(--gc-row-lg);
   padding-right: var(--gc-gap);
 }
 .commit-subject {
@@ -298,22 +299,22 @@ defineExpose({ refresh: loadLog, loading });
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-size: var(--gc-text);
+  font-size: var(--gc-fs-body);
   font-weight: 500;
   color: var(--el-text-color-primary);
 }
 .commit-hash {
   flex: none;
-  font-size: var(--gc-text);
-  color: var(--el-color-primary);
+  font-size: var(--gc-fs-body);
+  color: var(--gc-accent-text);
 }
 .commit-meta {
   display: flex;
   align-items: center;
   gap: var(--gc-gap);
-  height: var(--gc-line);
+  height: var(--gc-row-lg);
   margin-bottom: var(--gc-gap);
-  font-size: var(--gc-text);
+  font-size: var(--gc-fs-body);
   color: var(--el-text-color-secondary);
   min-width: 0;
   overflow: hidden;
@@ -334,26 +335,26 @@ defineExpose({ refresh: loadLog, loading });
 }
 .commit-meta .add {
   flex: none;
-  color: var(--el-color-success);
+  color: var(--gc-green);
 }
 .commit-meta .del {
   flex: none;
-  color: var(--el-color-danger);
+  color: var(--gc-red);
 }
 .commit-meta .warn {
   flex: none;
-  color: var(--el-color-warning);
+  color: var(--gc-amber);
 }
 .commit-body-toggle {
   display: block;
-  height: var(--gc-line);
+  height: var(--gc-row-lg);
   margin: 0 0 var(--gc-gap);
   padding: 0;
   border: 0;
   background: none;
-  color: var(--el-color-primary);
+  color: var(--gc-accent-text);
   font: inherit;
-  font-size: var(--gc-text);
+  font-size: var(--gc-fs-body);
   cursor: pointer;
 }
 .commit-body {
@@ -362,7 +363,7 @@ defineExpose({ refresh: loadLog, loading });
   background: var(--el-fill-color-light);
   border-radius: var(--gc-radius);
   white-space: pre-wrap;
-  font-size: var(--gc-text);
+  font-size: var(--gc-fs-body);
 }
 .diff-wrap {
   min-height: 200px;
@@ -375,6 +376,6 @@ defineExpose({ refresh: loadLog, loading });
 }
 .pick-hint {
   color: var(--el-text-color-secondary);
-  font-size: var(--gc-text);
+  font-size: var(--gc-fs-body);
 }
 </style>

@@ -187,9 +187,9 @@ function toolEnabled(t: ToolSummary): boolean {
 }
 
 const methodOptions = computed(() => [
-  { id: 'cli' as const, title: cliCardTitle(), ready: cliReady.value },
-  { id: 'token' as const, title: tokenCardTitle(), ready: tokenReady.value },
-  { id: 'browser' as const, title: 'C. 仅打开浏览器创建页', ready: true }
+  { id: 'cli' as const, title: cliCardTitle(), ready: cliReady.value, icon: 'terminal' },
+  { id: 'token' as const, title: tokenCardTitle(), ready: tokenReady.value, icon: 'key' },
+  { id: 'browser' as const, title: 'C. 仅打开浏览器创建页', ready: true, icon: 'external' }
 ]);
 
 const tokenHint = computed(() => {
@@ -200,7 +200,7 @@ const tokenHint = computed(() => {
 
 const tokenPlaceholder = computed(() => {
   const preview = current.value?.tokenPreview?.trim();
-  if (current.value?.tokenSet && preview) return `已保存 ${preview}，输入新 Token 覆盖`;
+  if (current.value?.tokenSet && preview) return `已保存 ${preview}，明文不回填，输入新 Token 覆盖`;
   if (platform.value === 'github') return 'ghp_… 或 github_pat_…';
   if (platform.value === 'gitlab') return 'glpat-…';
   return '输入 Token';
@@ -459,7 +459,8 @@ async function removeHost(host: string): Promise<void> {
     await ElMessageBox.confirm(`清除 ${host} 上保存的 Token 与覆盖项？`, '删除域名配置', {
       confirmButtonText: '清除',
       cancelButtonText: '取消',
-      type: 'warning'
+      type: 'warning',
+      closeOnClickModal: false
     });
   } catch {
     return;
@@ -513,7 +514,8 @@ async function clearLlmKey(): Promise<void> {
     await ElMessageBox.confirm('清除已保存的模型 API Key？聊天将无法调用模型。', '确认', {
       confirmButtonText: '清除',
       cancelButtonText: '取消',
-      type: 'warning'
+      type: 'warning',
+      closeOnClickModal: false
     });
   } catch {
     return;
@@ -530,55 +532,66 @@ async function clearLlmKey(): Promise<void> {
 
 <template>
   <div class="page settings-page">
-    <h2 class="page-title">设置</h2>
-    <p v-if="repos.serverVersion" class="page-version">服务 {{ repos.serverVersion }}</p>
     <el-alert v-if="settings.error" :title="settings.error" type="error" :closable="false" show-icon class="mb" />
 
-    <div class="gc-chip-tabs">
-      <button
-        v-for="t in settingTabs"
-        :key="t.id"
-        type="button"
-        :class="{ on: activeTab === t.id }"
-        @click="activeTab = t.id"
-      >
-        {{ t.label }}
-      </button>
-    </div>
+    <div
+      class="settings-col"
+      :class="{ wide: activeTab === 'template' || activeTab === 'git', fill: activeTab === 'git' }"
+    >
+      <div class="gc-chip-tabs">
+        <button
+          v-for="t in settingTabs"
+          :key="t.id"
+          type="button"
+          :class="{ on: activeTab === t.id }"
+          @click="activeTab = t.id"
+        >
+          {{ t.label }}
+        </button>
+      </div>
 
-    <div class="settings-body" :class="{ fill: activeTab === 'template' || activeTab === 'git' }">
-      <section v-show="activeTab === 'mr'" class="stack">
-        <div class="gc-glass pad">
-          <p class="gc-eyebrow">默认远程</p>
-          <div class="remote-bar">
-            <template v-if="hasRepoRemotes">
-              <el-select
-                v-model="selectedRemote"
-                class="remote-select"
-                :disabled="settings.saving"
-                @change="onRemoteChange"
+      <section v-show="activeTab === 'mr'" class="tab-pane">
+        <div class="set-card">
+          <header class="card-head">
+            <GcIcon name="remote" :size="14" />
+            <h3>默认远程</h3>
+            <span class="spacer" />
+            <el-tag v-if="hasRepoRemotes" size="small" effect="plain">{{ platformLabel(platform) }}</el-tag>
+          </header>
+          <div class="set-body">
+            <div class="remote-bar">
+              <template v-if="hasRepoRemotes">
+                <el-select
+                  v-model="selectedRemote"
+                  class="remote-select"
+                  :disabled="settings.saving"
+                  @change="onRemoteChange"
+                >
+                  <el-option v-for="r in remotes" :key="r.name" :label="r.name" :value="r.name" />
+                </el-select>
+                <span class="mono muted remote-url" :title="selectedRemoteUrl">{{ selectedRemoteUrl || '—' }}</span>
+              </template>
+              <span v-else class="mr-hint">{{
+                repos.currentId ? '当前仓库没有 remote' : '未选择仓库，请先在工作台打开仓库'
+              }}</span>
+            </div>
+            <p class="fhint">用于 fetch、MR 短名剥前缀、CLI 未传远程时的默认值。切换后立即保存。</p>
+            <div v-if="hasRepoRemotes && platform === 'unknown'" class="mr-platform-row">
+              <span class="mr-hint">未能自动识别远程平台，请手动选择。</span>
+              <el-button :disabled="!current?.host || settings.saving" @click="pickPlatform('github')"
+                >GitHub</el-button
               >
-                <el-option v-for="r in remotes" :key="r.name" :label="r.name" :value="r.name" />
-              </el-select>
-              <span class="mono muted remote-url" :title="selectedRemoteUrl">{{ selectedRemoteUrl || '—' }}</span>
-              <el-tag size="small" effect="plain">{{ platformLabel(platform) }}</el-tag>
-            </template>
-            <span v-else class="mr-hint">{{
-              repos.currentId ? '当前仓库没有 remote' : '未选择仓库，请先在工作台打开仓库'
-            }}</span>
-          </div>
-          <p class="mr-hint">用于 fetch、MR 短名剥前缀、CLI 未传远程时的默认值。切换后立即保存。</p>
-          <div v-if="hasRepoRemotes && platform === 'unknown'" class="mr-platform-row">
-            <span class="mr-hint">未能自动识别远程平台，请手动选择。</span>
-            <el-button :disabled="!current?.host || settings.saving" @click="pickPlatform('github')">GitHub</el-button>
-            <el-button :disabled="!current?.host || settings.saving" @click="pickPlatform('gitlab')">GitLab</el-button>
+              <el-button :disabled="!current?.host || settings.saving" @click="pickPlatform('gitlab')"
+                >GitLab</el-button
+              >
+            </div>
           </div>
         </div>
 
         <div
           v-for="opt in methodOptions"
           :key="opt.id"
-          class="gc-glass opt"
+          class="gc-card opt"
           :class="{ on: method === opt.id, disabled: settings.saving }"
           role="button"
           tabindex="0"
@@ -586,6 +599,7 @@ async function clearLlmKey(): Promise<void> {
           @keydown.enter.prevent="selectMethod(opt.id)"
         >
           <header class="opt-head">
+            <GcIcon :name="opt.icon" :size="14" class="opt-ico" />
             <strong>{{ opt.title }}</strong>
             <span :class="opt.ready ? 'ok' : 'bad'">{{ opt.ready ? '可用' : '未就绪' }}</span>
           </header>
@@ -650,9 +664,6 @@ async function clearLlmKey(): Promise<void> {
                         :placeholder="tokenPlaceholder"
                         :disabled="platform === 'unknown' || validatingToken"
                       />
-                      <p v-if="current.tokenSet && current.tokenPreview" class="mr-hint">
-                        已保存 {{ current.tokenPreview }}（明文不回填，输入新 Token 可覆盖）
-                      </p>
                       <p class="mr-hint">{{ tokenHint }}</p>
                     </div>
                   </el-form-item>
@@ -703,114 +714,176 @@ async function clearLlmKey(): Promise<void> {
           </div>
         </div>
 
-        <div v-if="showCurrentHostCard && currentHostProfile" class="gc-glass pad">
-          <p class="gc-eyebrow">当前远程凭证</p>
-          <p class="mr-hint">只显示当前选中远程的域名。其它实例上的 Token 不在这里列出。</p>
-          <ul class="host-list">
-            <li class="host-row">
-              <span class="mono">{{ currentHostProfile.host }}</span>
-              <el-tag size="small" effect="plain">{{
-                currentHostProfile.platform === 'github' ? 'GitHub' : 'GitLab'
-              }}</el-tag>
-              <el-tag size="small" :type="currentHostProfile.tokenSet ? 'success' : 'info'" effect="plain">
-                {{ currentHostProfile.tokenSet ? currentHostProfile.tokenPreview || '已配置 Token' : '无 Token' }}
-              </el-tag>
-              <el-button link type="danger" @click="removeHost(currentHostProfile.host)">清除</el-button>
-            </li>
-          </ul>
-        </div>
-      </section>
-
-      <section v-show="activeTab === 'template'" class="template-pane">
-        <MrTemplateSettings />
-      </section>
-
-      <section v-show="activeTab === 'llm'" class="stack">
-        <div class="gc-glass pad">
-          <p class="gc-eyebrow">聊天模型</p>
-          <p class="mr-hint">
-            Key 与 MR Token 一样只存在本机设置里，不进 MCP 工具参数，页面不回填明文。浏览器和桌面同一套配置。
-          </p>
-          <label class="kv">
-            供应商
-            <el-select model-value="openai" disabled>
-              <el-option label="OpenAI 兼容" value="openai" />
-            </el-select>
-          </label>
-          <label class="kv">
-            模型名
-            <el-input v-model="llmModel" placeholder="gpt-4.1" />
-          </label>
-          <label class="kv">
-            Base URL
-            <el-input v-model="llmBaseUrl" placeholder="空 = https://api.openai.com/v1 ；兼容网关填到 /v1" />
-          </label>
-          <label class="kv">
-            API Key
-            <el-input
-              v-model="llmKeyInput"
-              type="password"
-              show-password
-              :placeholder="settings.llm?.tokenSet ? `已保存 ${settings.llm.tokenPreview}，输入新 Key 覆盖` : 'sk-…'"
-            />
-          </label>
-          <div class="row">
-            <el-button type="primary" :loading="settings.saving" @click="saveLlm">保存</el-button>
-            <el-button :disabled="!settings.llm?.tokenSet || settings.saving" @click="clearLlmKey">清除 Key</el-button>
+        <div v-if="showCurrentHostCard && currentHostProfile" class="set-card">
+          <header class="card-head">
+            <GcIcon name="key" :size="14" />
+            <h3>当前远程凭证</h3>
+            <span class="spacer" />
+            <span class="chip plain">{{ currentHostProfile.platform === 'github' ? 'GitHub' : 'GitLab' }}</span>
+          </header>
+          <div class="set-body">
+            <p class="fhint">只显示当前选中远程的域名。其它实例上的 Token 不在这里列出。</p>
+            <ul class="host-list">
+              <li class="host-row">
+                <span class="mono">{{ currentHostProfile.host }}</span>
+                <el-tag size="small" :type="currentHostProfile.tokenSet ? 'success' : 'info'" effect="plain">
+                  {{ currentHostProfile.tokenSet ? currentHostProfile.tokenPreview || '已配置 Token' : '无 Token' }}
+                </el-tag>
+                <el-button link type="danger" @click="removeHost(currentHostProfile.host)">清除</el-button>
+              </li>
+            </ul>
           </div>
         </div>
       </section>
 
-      <section v-show="activeTab === 'git'" class="git-split">
-        <aside class="gc-glass pad git-side">
-          <p class="gc-eyebrow">默认行为</p>
-          <label class="kv">
-            dry-run 默认
-            <el-switch v-model="gitDraft.dryRunDefault" />
-          </label>
-          <p class="hint">开启后写操作（MCP / CLI）默认只生成预览，不真正执行。</p>
-          <p class="field-label">允许打开的仓库</p>
-          <el-input
-            v-model="gitDraft.allowedReposText"
-            type="textarea"
-            :rows="6"
-            placeholder="一行一个本地路径。留空 = 不限制"
-          />
-          <p class="hint">
-            非空时，打开路径必须等于其中一条或位于其下。空名单不限制路径，MCP 带的 repoPath 同样不限制。
-          </p>
-          <div class="row">
-            <el-button @click="copyAccessSecret">复制本机访问密钥</el-button>
+      <section v-show="activeTab === 'template'" class="tab-pane">
+        <div class="set-card spec-card">
+          <header class="card-head">
+            <GcIcon name="file" :size="14" />
+            <h3>正文规范</h3>
+            <span class="spacer" />
+            <span class="chip plain">Markdown</span>
+          </header>
+          <div class="set-body">
+            <MrTemplateSettings />
           </div>
-          <p class="hint">
-            HTTP 的 /api 与 /mcp 要带请求头 X-Git-Cockpit-Secret。探活不校验。能读到 config.json
-            的本机进程不受这道头限制。
-          </p>
-          <div v-if="loaded" class="row">
-            <el-button type="primary" :loading="settings.saving" :disabled="!gitDirty" @click="saveGit">保存</el-button>
-            <el-button :disabled="!gitDirty" @click="syncGitDraft">放弃</el-button>
-          </div>
-        </aside>
-        <div class="gc-glass pad git-main" v-loading="settings.loading">
-          <p class="hint git-main-hint">
-            点芯片启用或禁用。高危左边红条，默认关。打开后执行前仍会自动备份。没有审批队列。
-          </p>
-          <div v-for="g in gitToolGroups" :key="g.name" class="git-pack">
-            <p class="git-pack-h">
-              {{ g.name }} <span>{{ g.items.length }}</span>
+        </div>
+      </section>
+
+      <section v-show="activeTab === 'llm'" class="tab-pane">
+        <div class="set-card">
+          <header class="card-head">
+            <GcIcon name="cpu" :size="14" />
+            <h3>聊天模型</h3>
+            <span class="spacer" />
+            <span class="chip plain">OpenAI 兼容</span>
+          </header>
+          <div class="set-body">
+            <p class="fhint">
+              Key 与 MR Token 一样只存在本机设置里，不进 MCP 工具参数，页面不回填明文。浏览器和桌面同一套配置。
             </p>
-            <div class="git-wall">
-              <button
-                v-for="t in g.items"
-                :key="t.name"
-                type="button"
-                class="git-chip"
-                :class="{ on: toolEnabled(t), high: t.riskLevel === 'dangerous' }"
-                :title="t.description"
-                @click="toggleChip(t)"
+            <div class="frow">
+              <label>模型名</label>
+              <div class="fc">
+                <div class="fctrl">
+                  <el-input v-model="llmModel" placeholder="gpt-4.1" />
+                </div>
+              </div>
+            </div>
+            <div class="frow">
+              <label>Base URL</label>
+              <div class="fc">
+                <div class="fctrl">
+                  <el-input v-model="llmBaseUrl" placeholder="空 = https://api.openai.com/v1 ；兼容网关填到 /v1" />
+                </div>
+                <span class="fhint">留空使用官方地址；自建网关需兼容 /v1/chat/completions 协议。</span>
+              </div>
+            </div>
+            <div class="frow">
+              <label>API Key</label>
+              <div class="fc">
+                <div class="fctrl">
+                  <el-input
+                    v-model="llmKeyInput"
+                    type="password"
+                    show-password
+                    autocomplete="new-password"
+                    :placeholder="
+                      settings.llm?.tokenSet ? `已保存 ${settings.llm.tokenPreview}，输入新 Key 覆盖` : 'sk-…'
+                    "
+                  />
+                </div>
+              </div>
+            </div>
+          </div>
+          <footer class="card-foot">
+            <span class="saved">任务执行本身不消耗模型额度</span>
+            <span class="spacer" />
+            <el-button :disabled="!settings.llm?.tokenSet || settings.saving" @click="clearLlmKey">清除 Key</el-button>
+            <el-button type="primary" :loading="settings.saving" @click="saveLlm">保存</el-button>
+          </footer>
+        </div>
+      </section>
+
+      <section v-show="activeTab === 'git'" class="tab-pane">
+        <div class="git-ops-split">
+          <div class="set-card">
+            <header class="card-head">
+              <GcIcon name="shield" :size="14" />
+              <h3>默认行为</h3>
+            </header>
+            <div class="set-body">
+              <div class="swrow">
+                <div class="sw-copy">
+                  <b>dry-run 默认</b>
+                  <span>开启后写操作（MCP / CLI）默认只生成预览，不真正执行。</span>
+                </div>
+                <el-switch v-model="gitDraft.dryRunDefault" />
+              </div>
+              <div class="frow stack">
+                <label>允许打开的仓库</label>
+                <div class="fc">
+                  <div class="fctrl">
+                    <el-input
+                      v-model="gitDraft.allowedReposText"
+                      type="textarea"
+                      :rows="6"
+                      placeholder="一行一个本地路径。留空 = 不限制"
+                    />
+                  </div>
+                  <span class="fhint">
+                    非空时，打开路径必须等于其中一条或位于其下。空名单不限制路径，MCP 带的 repoPath 同样不限制。
+                  </span>
+                </div>
+              </div>
+              <div class="frow stack">
+                <label>本机访问密钥</label>
+                <div class="fc">
+                  <div class="fctrl">
+                    <el-button @click="copyAccessSecret">复制本机访问密钥</el-button>
+                  </div>
+                  <span class="fhint">
+                    HTTP 的 /api 与 /mcp 要带请求头 X-Git-Cockpit-Secret。探活不校验。能读到 config.json
+                    的本机进程不受这道头限制。
+                  </span>
+                </div>
+              </div>
+            </div>
+            <footer class="card-foot">
+              <span class="spacer" />
+              <el-button :disabled="!gitDirty" @click="syncGitDraft">放弃</el-button>
+              <el-button type="primary" :loading="settings.saving" :disabled="!gitDirty" @click="saveGit"
+                >保存</el-button
               >
-                {{ toolChipLabel(t.name) }}
-              </button>
+            </footer>
+          </div>
+          <div class="set-card" v-loading="settings.loading">
+            <header class="card-head">
+              <GcIcon name="list" :size="14" />
+              <h3>工具开关</h3>
+              <span class="spacer" />
+              <span class="chip plain">高危左边红条，默认关</span>
+            </header>
+            <div class="set-body">
+              <p class="fhint">点芯片启用或禁用。打开后执行前仍会自动备份。没有审批队列。</p>
+              <div v-for="g in gitToolGroups" :key="g.name" class="git-pack">
+                <p class="git-pack-h">
+                  {{ g.name }} <span>{{ g.items.length }}</span>
+                </p>
+                <div class="git-wall">
+                  <button
+                    v-for="t in g.items"
+                    :key="t.name"
+                    type="button"
+                    class="git-chip"
+                    :class="{ on: toolEnabled(t), high: t.riskLevel === 'dangerous' }"
+                    :title="t.description"
+                    @click="toggleChip(t)"
+                  >
+                    {{ toolChipLabel(t.name) }}
+                  </button>
+                </div>
+              </div>
             </div>
           </div>
         </div>
@@ -826,56 +899,261 @@ async function clearLlmKey(): Promise<void> {
   flex-direction: column;
   overflow: hidden;
 }
-.page-title,
-.page-version,
-.settings-page > .el-alert,
+.settings-page > .el-alert {
+  flex: none;
+}
+/* 设置主体：tab + 内容同容器居中；双 pane tab 加宽到 1200（对齐设计稿 1.2） */
+.settings-col {
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  max-width: 880px;
+  margin: 0 auto;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  gap: var(--gc-gap);
+  padding-bottom: var(--gc-pad);
+}
+.settings-col.wide {
+  max-width: 1200px;
+}
 .gc-chip-tabs {
   flex: none;
 }
-.settings-body {
+.tab-pane {
+  display: flex;
+  flex-direction: column;
+  gap: var(--gc-s3);
+  min-width: 0;
+}
+/* 双 pane 栅格（设计稿 3.1）：表单 : 工具墙 = 4 : 6 */
+.git-ops-split {
+  display: grid;
+  grid-template-columns: minmax(320px, 4fr) minmax(600px, 6fr);
+  gap: var(--gc-s3);
+  align-items: start;
+}
+.settings-col.fill {
+  overflow: hidden;
+}
+.settings-col.fill > .tab-pane,
+.settings-col.fill .git-ops-split {
+  flex: 1;
+  min-height: 0;
+}
+.settings-col.fill .git-ops-split {
+  grid-template-rows: minmax(0, 1fr);
+  align-items: stretch;
+}
+.settings-col.fill .git-ops-split > .set-card:first-child {
+  align-self: start;
+}
+.settings-col.fill .git-ops-split > .set-card:last-child {
+  min-height: 0;
+}
+.settings-col.fill .git-ops-split > .set-card:last-child .set-body {
   flex: 1;
   min-height: 0;
   overflow: auto;
-  padding: var(--gc-pad);
 }
-.settings-body.fill {
-  overflow: hidden;
+@media (max-width: 959px) {
+  .settings-col.wide {
+    max-width: 880px;
+  }
+  .git-ops-split {
+    grid-template-columns: 1fr;
+  }
+  .settings-col.fill {
+    overflow: auto;
+  }
+  .settings-col.fill .git-ops-split > .set-card:last-child .set-body {
+    overflow: visible;
+  }
+}
+/* set-card 框架：card-head（36px page 底）+ set-body + card-foot */
+.set-card {
   display: flex;
   flex-direction: column;
+  background: var(--gc-card);
+  border: 1px solid var(--gc-line);
+  border-radius: var(--gc-radius);
+  overflow: hidden;
+  flex: none;
+}
+.settings-col.fill .set-card.git-main {
+  flex: 1;
+  min-height: 0;
+}
+.card-head {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 36px;
+  padding: 0 var(--gc-pad);
+  background: var(--gc-page);
+  border-bottom: 1px solid var(--gc-line);
+  color: var(--gc-text-2);
+}
+.card-head h3 {
+  margin: 0;
+  font-size: var(--gc-fs-body);
+  font-weight: 600;
+  color: var(--gc-text);
+}
+.card-head .spacer {
+  flex: 1;
+}
+.card-head .chip {
+  height: 20px;
+  padding: 0 8px;
+  border-radius: var(--gc-r-tag);
+  background: var(--el-fill-color);
+  color: var(--gc-text-3);
+  font-size: var(--gc-fs-meta);
+  display: inline-flex;
+  align-items: center;
+}
+.set-body {
+  padding: var(--gc-pad);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+/* 表单行：标签 140 + 控件 */
+.frow {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--gc-pad);
+  min-width: 0;
+}
+.frow > label {
+  flex: none;
+  width: 88px;
+  font-size: var(--gc-fs-body);
+  color: var(--gc-text-2);
+  line-height: var(--gc-control);
+  text-align: right;
+}
+.frow.stack {
+  flex-direction: column;
+  gap: 5px;
+}
+.frow.stack > label {
+  width: auto;
+  text-align: left;
+  line-height: var(--gc-lh-body);
+}
+/* swrow：标题 + 说明 + 右侧开关（设计稿 4.3） */
+.swrow {
+  display: flex;
+  align-items: center;
+  gap: var(--gc-s3);
+  padding: 7px 0;
+  border-bottom: 1px solid var(--gc-line-weak);
+}
+.swrow:last-child {
+  border-bottom: 0;
+  padding-bottom: 0;
+}
+.swrow .sw-copy {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.swrow .sw-copy b {
+  font-size: var(--gc-fs-body);
+  font-weight: 500;
+  color: var(--gc-text);
+  line-height: 1.35;
+}
+.swrow .sw-copy span {
+  font-size: var(--gc-fs-meta);
+  color: var(--gc-text-3);
+  line-height: 1.45;
+}
+.spec-card {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+.spec-card > .set-body {
+  flex: 1;
+  min-height: 0;
+}
+.frow > .fc {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.fctrl {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.fctrl .el-input,
+.fctrl .el-select {
+  flex: 1;
+  min-width: 0;
+}
+.fhint {
+  font-size: var(--gc-fs-meta);
+  color: var(--gc-text-3);
+  line-height: 1.5;
+  margin: 0;
+}
+.card-foot {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: var(--gc-gap);
+  min-height: 40px;
+  padding: var(--gc-gap) var(--gc-pad);
+  border-top: 1px solid var(--gc-line);
+  background: var(--gc-page);
+  font-size: var(--gc-fs-meta);
+  color: var(--gc-text-3);
+}
+.card-foot .spacer {
+  flex: 1;
 }
 .stack {
   display: flex;
   flex-direction: column;
   gap: var(--gc-gap);
-  max-width: 720px;
   padding-bottom: var(--gc-pad);
 }
+/* git tab：上下堆叠（对齐设计稿单列卡片，不用左右分栏） */
 .git-split {
   flex: 1;
   min-height: 0;
-  display: grid;
-  grid-template-columns: minmax(220px, 280px) minmax(0, 1fr);
+  display: flex;
+  flex-direction: column;
   gap: var(--gc-gap);
 }
 .git-side {
-  align-self: start;
+  flex: none;
 }
 .git-main {
+  flex: 1;
   min-width: 0;
   overflow: auto;
-}
-.git-main-hint {
-  margin-top: 0;
 }
 .git-pack + .git-pack {
   margin-top: var(--gc-pad);
 }
 .git-pack-h {
   margin: 0 0 var(--gc-gap);
-  font-size: var(--gc-text);
+  font-size: var(--gc-fs-body);
   letter-spacing: 0.08em;
   text-transform: uppercase;
-  color: var(--el-color-primary);
+  color: var(--gc-accent-text);
 }
 .git-pack-h span {
   margin-left: 6px;
@@ -896,29 +1174,29 @@ async function clearLlmKey(): Promise<void> {
   background: var(--el-fill-color-light);
   color: var(--el-text-color-secondary);
   font: inherit;
-  font-size: var(--gc-text);
+  font-size: var(--gc-fs-body);
   cursor: pointer;
   display: inline-flex;
   align-items: center;
   gap: 6px;
 }
 .git-chip.on {
-  background: color-mix(in srgb, var(--el-color-primary) 22%, transparent);
-  color: var(--el-text-color-primary);
+  background: var(--gc-accent-weak);
+  color: var(--gc-accent-text);
 }
 .git-chip.high {
-  box-shadow: inset 2px 0 0 var(--el-color-danger);
+  box-shadow: inset 2px 0 0 var(--gc-red);
 }
 .chip-ask {
-  font-size: 11px;
+  font-size: var(--gc-fs-meta);
   padding: 0 4px;
-  border-radius: 4px;
+  border-radius: var(--gc-r-tag);
   background: var(--el-fill-color);
   color: var(--el-text-color-secondary);
 }
 .chip-ask.on {
-  background: color-mix(in srgb, var(--el-color-danger) 35%, transparent);
-  color: var(--el-color-danger);
+  background: var(--gc-red-weak);
+  color: var(--gc-red);
 }
 @media (max-width: 900px) {
   .git-split {
@@ -929,15 +1207,22 @@ async function clearLlmKey(): Promise<void> {
   padding: var(--gc-pad);
 }
 .opt {
-  padding: var(--gc-pad);
+  padding: var(--gc-s2) var(--gc-pad);
   text-align: left;
   color: inherit;
   cursor: pointer;
   font: inherit;
   width: 100%;
+  transition:
+    background var(--gc-t-micro) var(--gc-ease),
+    border-color var(--gc-t-micro) var(--gc-ease);
+}
+.opt:hover {
+  border-color: var(--gc-line-strong);
 }
 .opt.on {
-  box-shadow: 0 0 0 1px var(--el-color-primary) inset;
+  background: var(--gc-accent-weak);
+  border-color: var(--gc-accent);
 }
 .opt.disabled {
   cursor: default;
@@ -945,38 +1230,37 @@ async function clearLlmKey(): Promise<void> {
 .opt-head {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  min-height: var(--gc-control);
   gap: var(--gc-gap);
+  min-height: var(--gc-control);
+}
+.opt-head .opt-ico {
+  flex: none;
+  color: var(--gc-text-3);
 }
 .opt-head strong {
-  font-size: var(--gc-text);
+  flex: 1;
+  min-width: 0;
+  font-size: var(--gc-fs-body);
+  font-weight: 600;
+  color: var(--gc-text);
 }
 .ok {
-  color: var(--el-color-success);
-  font-size: var(--gc-text);
+  color: var(--gc-green);
+  font-size: var(--gc-fs-body);
 }
 .bad {
-  color: var(--el-color-danger);
-  font-size: var(--gc-text);
+  color: var(--gc-red);
+  font-size: var(--gc-fs-body);
 }
 .hint {
   margin: var(--gc-gap) 0 0;
-  font-size: var(--gc-text);
+  font-size: var(--gc-fs-body);
   line-height: 1.5;
   color: var(--el-text-color-secondary);
 }
 .field-label {
   margin: var(--gc-pad) 0 var(--gc-gap);
-  font-size: var(--gc-text);
-}
-.kv {
-  display: grid;
-  grid-template-columns: 140px minmax(0, 1fr);
-  align-items: center;
-  margin-top: var(--gc-gap);
-  min-height: var(--gc-line);
-  font-size: var(--gc-text);
+  font-size: var(--gc-fs-body);
 }
 .row {
   display: flex;
@@ -998,7 +1282,7 @@ async function clearLlmKey(): Promise<void> {
 }
 .mr-hint {
   margin: 0;
-  font-size: var(--gc-text);
+  font-size: var(--gc-fs-body);
   line-height: 1.5;
   color: var(--el-text-color-secondary);
 }
@@ -1008,7 +1292,7 @@ async function clearLlmKey(): Promise<void> {
 .remote-bar {
   display: flex;
   align-items: center;
-  min-height: var(--gc-line);
+  min-height: var(--gc-row-lg);
   gap: var(--gc-gap);
   flex-wrap: wrap;
 }
@@ -1024,12 +1308,12 @@ async function clearLlmKey(): Promise<void> {
   text-overflow: ellipsis;
   white-space: nowrap;
   color: var(--el-text-color-secondary);
-  font-size: var(--gc-text);
+  font-size: var(--gc-fs-body);
 }
 .mr-platform-row {
   display: flex;
   align-items: center;
-  min-height: var(--gc-line);
+  min-height: var(--gc-row-lg);
   gap: var(--gc-gap);
   flex-wrap: wrap;
   margin-top: var(--gc-gap);
@@ -1039,9 +1323,8 @@ async function clearLlmKey(): Promise<void> {
   flex-direction: column;
   gap: var(--gc-gap);
   margin-top: var(--gc-gap);
-  padding: var(--gc-pad);
-  border-radius: var(--gc-radius);
-  background: var(--el-fill-color-light);
+  padding-top: var(--gc-gap);
+  border-top: 1px solid var(--gc-line-weak);
 }
 .mr-stack {
   display: flex;
@@ -1052,9 +1335,9 @@ async function clearLlmKey(): Promise<void> {
 .mr-kv {
   display: flex;
   align-items: center;
-  min-height: var(--gc-line);
+  min-height: var(--gc-row-lg);
   gap: var(--gc-gap);
-  font-size: var(--gc-text);
+  font-size: var(--gc-fs-body);
   color: var(--el-text-color-regular);
 }
 .mr-kv span:first-child {
@@ -1074,20 +1357,20 @@ async function clearLlmKey(): Promise<void> {
 .mr-inline {
   display: flex;
   align-items: center;
-  min-height: var(--gc-line);
+  min-height: var(--gc-row-lg);
   gap: var(--gc-gap);
   flex-wrap: wrap;
 }
 .token-title-status {
   margin: 0;
-  font-size: var(--gc-text);
+  font-size: var(--gc-fs-body);
   line-height: 1.5;
 }
 .token-title-status.ok {
-  color: var(--el-color-success);
+  color: var(--gc-green);
 }
 .token-title-status.bad {
-  color: var(--el-color-danger);
+  color: var(--gc-red);
 }
 .token-title-status.muted {
   color: var(--el-text-color-secondary);
@@ -1100,7 +1383,7 @@ async function clearLlmKey(): Promise<void> {
 .host-row {
   display: flex;
   align-items: center;
-  min-height: var(--gc-line);
+  min-height: var(--gc-row-lg);
   gap: var(--gc-gap);
 }
 </style>

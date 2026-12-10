@@ -190,14 +190,22 @@ export type GitBranchDeleteArgs = z.infer<typeof GitBranchDeleteSchema>;
 
 export const GitMergeSchema = z.object({
   ...writeBase,
-  branch: z.string().describe('要合并进来的分支名')
+  branch: z.string().describe('要合并进来的分支名'),
+  into: z
+    .string()
+    .optional()
+    .describe('合入的目标分支，缺省为当前分支。指定非当前分支时在独立 worktree 中执行，主工作区不切换')
 });
 export type GitMergeArgs = z.infer<typeof GitMergeSchema>;
 
 export const GitPullSchema = z.object({
   ...writeBase,
   remote: z.string().optional().describe('远程名（缺省 origin）'),
-  branch: z.string().optional().describe('远端分支名')
+  branch: z.string().optional().describe('远端分支名'),
+  into: z
+    .string()
+    .optional()
+    .describe('拉取到的目标分支，缺省为当前分支。指定非当前分支时在独立 worktree 中执行，主工作区不切换')
 });
 export type GitPullArgs = z.infer<typeof GitPullSchema>;
 
@@ -376,7 +384,11 @@ export type GitRebaseArgs = z.infer<typeof GitRebaseSchema>;
 
 export const GitCherryPickSchema = z.object({
   ...writeBase,
-  commit: z.string().describe('要拣到当前分支的一个提交')
+  commit: z.string().describe('要拣到当前分支的一个提交'),
+  into: z
+    .string()
+    .optional()
+    .describe('拣选到的目标分支，缺省为当前分支。指定非当前分支时在独立 worktree 中执行，主工作区不切换')
 });
 export type GitCherryPickArgs = z.infer<typeof GitCherryPickSchema>;
 

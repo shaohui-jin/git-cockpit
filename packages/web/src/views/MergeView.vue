@@ -297,6 +297,42 @@ async function onMatrixPushTemp(payload: { into: string; from: string; branch: s
   if (!ok) lastWriteTool.value = null;
 }
 
+const loginWhich = computed(() => {
+  const p = mrPrep.value;
+  if (!p?.cliError || p.cliInstallUrl) return null;
+  if (p.platform === 'gitlab') return 'glab' as const;
+  if (p.platform === 'github') return 'gh' as const;
+  return null;
+});
+
+async function refreshMrPrep(): Promise<void> {
+  const id = repoId();
+  const temp = applyResult.value?.tempBranch;
+  if (id == null || !temp) return;
+  mrPrep.value = await api.mrPrepare(id, {
+    into: pairInto.value,
+    from: pairFrom.value,
+    sourceBranch: temp
+  });
+}
+
+async function reloadCli(): Promise<void> {
+  try {
+    await refreshMrPrep();
+    if (mrPrep.value && !mrPrep.value.cliError) ElMessage.success('CLI 已登录');
+  } catch (e) {
+    ElMessage.error(e instanceof Error ? e.message : String(e));
+  }
+}
+
+async function openLogin(which: 'gh' | 'glab'): Promise<void> {
+  try {
+    await api.openCliLogin(which);
+  } catch (e) {
+    ElMessage.error(e instanceof Error ? e.message : String(e));
+  }
+}
+
 async function onConfirmed(): Promise<void> {
   const exec: ToolExecResult | null = await executeConfirmed();
   if (!exec?.success) return;
@@ -321,17 +357,10 @@ async function onConfirmed(): Promise<void> {
       backToMatrix();
       return;
     }
-    const id = repoId();
-    if (id != null) {
-      try {
-        mrPrep.value = await api.mrPrepare(id, {
-          into: pairInto.value,
-          from: pairFrom.value,
-          sourceBranch: applyResult.value.tempBranch
-        });
-      } catch {
-        mrPrep.value = null;
-      }
+    try {
+      await refreshMrPrep();
+    } catch {
+      mrPrep.value = null;
     }
     void session.refreshSurvey();
   } else if (lastWriteTool.value === 'git_mr_create') {
@@ -454,19 +483,13 @@ watch([pairInto, pairFrom], () => {
 <template>
   <div class="page merge-page">
     <div class="page-head">
-      <h2 class="page-title">合并</h2>
-      <div class="head-actions">
-        <div class="gc-chip-tabs">
-          <button type="button" :class="{ on: mode === 'pair' }" @click="mode = 'pair'">单对预演</button>
-          <button type="button" :class="{ on: mode === 'matrix' }" @click="mode = 'matrix'">矩阵</button>
-        </div>
-        <el-button v-if="mode === 'pair' && canRun" :loading="loading" type="primary" @click="runPreview"
-          >预演</el-button
-        >
+      <div class="gc-chip-tabs">
+        <button type="button" :class="{ on: mode === 'pair' }" @click="mode = 'pair'">单对预演</button>
+        <button type="button" :class="{ on: mode === 'matrix' }" @click="mode = 'matrix'">矩阵</button>
       </div>
     </div>
 
-    <div v-if="mode === 'pair' && trail && trailCurrent" class="trail gc-glass">
+    <div v-if="mode === 'pair' && trail && trailCurrent" class="trail gc-card">
       <el-button size="small" @click="backToMatrix">← 返回矩阵</el-button>
       <span class="trail-pos mono">{{ trail.index + 1 }} / {{ trail.pairs.length }}</span>
       <span class="trail-pair mono">
@@ -497,7 +520,7 @@ watch([pairInto, pairFrom], () => {
       show-icon
     />
 
-    <div v-if="!canRun" class="empty gc-glass">
+    <div v-if="!canRun" class="empty gc-card">
       <strong>还没选仓库</strong>
       <p>请先在工作台打开仓库再预演。</p>
       <el-button type="primary" @click="router.push('/dashboard')">去工作台</el-button>
@@ -509,39 +532,40 @@ watch([pairInto, pairFrom], () => {
 
     <template v-else>
       <div class="pair-col">
-        <section class="gc-glass river">
-          <div class="lane theirs">
-            <small>我的 from</small>
-            <BranchTreeSelect v-model="pairFrom" exclude-merge-temp placeholder="选择我的分支" />
-          </div>
-          <div class="flow">
-            <svg viewBox="0 0 200 80" preserveAspectRatio="none" aria-hidden="true">
-              <path d="M0 20 C 80 20, 80 40, 200 40" />
-              <path d="M0 60 C 80 60, 80 40, 200 40" />
-            </svg>
-            <span class="stamp" :class="stampClass">{{ stampText }}</span>
-          </div>
-          <div class="lane ours">
-            <small>合入 into</small>
-            <BranchTreeSelect v-model="pairInto" remote-first exclude-merge-temp placeholder="选择合入目标" />
+        <section class="gc-card river set-card">
+          <header class="card-head">
+            <GcIcon name="eye" :size="14" />
+            <h3>合并预演</h3>
+            <span class="spacer" />
+            <span class="chip">只读 · 不改动工作区</span>
+          </header>
+          <div class="set-body">
+            <div class="sel-row">
+              <span class="sel-label from">from</span>
+              <BranchTreeSelect v-model="pairFrom" exclude-merge-temp placeholder="选择我的分支" />
+              <span class="sel-arrow"><GcIcon name="chevron" :size="12" /></span>
+              <span class="sel-label into">into</span>
+              <BranchTreeSelect v-model="pairInto" remote-first exclude-merge-temp placeholder="选择合入目标" />
+              <label class="fetch">
+                先 fetch
+                <el-switch v-model="fetchRemote" />
+              </label>
+              <el-button :loading="loading" type="primary" size="small" @click="runPreview">预演</el-button>
+              <span class="grow" />
+              <span class="stamp" :class="stampClass">{{ stampText }}</span>
+            </div>
+            <p class="tip">
+              <template v-if="fromMatrix">
+                从矩阵进来：选边后点「完成冲突处理」，只记到本地临时分支（不推送、不改工作区当前分支），然后回矩阵统一看。
+              </template>
+              <template v-else>
+                预演使用 <span class="mono">git merge-tree</span>，不会改工作区。方向：把「我的分支」合入「合入目标」。
+              </template>
+            </p>
           </div>
         </section>
-        <div class="river-tools">
-          <label class="fetch">
-            先 fetch
-            <el-switch v-model="fetchRemote" />
-          </label>
-          <p class="tip">
-            <template v-if="fromMatrix">
-              从矩阵进来：选边后点「完成冲突处理」，只记到本地临时分支（不推送、不改工作区当前分支），然后回矩阵统一看。
-            </template>
-            <template v-else>
-              预演使用 <span class="mono">git merge-tree</span>，不会改工作区。方向：把「我的分支」合入「合入目标」。
-            </template>
-          </p>
-        </div>
 
-        <section v-if="showRecorded" class="gc-glass pad next-pane">
+        <section v-if="showRecorded" class="gc-card pad next-pane">
           <p class="gc-eyebrow">已记入本地</p>
           <p class="tip">
             选边已写到临时分支
@@ -554,7 +578,7 @@ watch([pairInto, pairFrom], () => {
           </div>
         </section>
 
-        <section v-if="preview && !applyResult" class="gc-glass pad next-pane fill">
+        <section v-if="preview && !applyResult" class="gc-card pad next-pane fill">
           <div class="result-head">
             <p class="gc-eyebrow">{{ outcomeLabel || '预演结果' }}</p>
             <span class="mono sha"
@@ -596,13 +620,11 @@ watch([pairInto, pairFrom], () => {
           <p v-else-if="situation === 'already_merged'" class="tip tip-inline">
             「我的分支」已经包含在合入目标里，没有可合并的新提交，无需操作。
           </p>
-          <p v-else-if="preview.outcome === 'conflicts'" class="tip tip-inline">
+          <p v-else-if="preview.outcome === 'conflicts' && (truncatedConflicts || fromMatrix)" class="tip tip-inline">
             {{
               truncatedConflicts
                 ? '冲突文件超过展示上限，无法在网页选边。请缩小范围或提高 maxFiles。'
-                : fromMatrix
-                  ? '红块选边后点「完成冲突处理」：写入本地临时分支，不推送，随后回矩阵。'
-                  : '红块用 ≫ / ≪ 选线上或我的；绿=新增、蓝=修改，已自动进入结果。'
+                : '红块选边后点「完成冲突处理」：写入本地临时分支，不推送，随后回矩阵。'
             }}
           </p>
           <p v-else-if="preview.outcome === 'unrelated'" class="tip tip-inline">
@@ -625,22 +647,14 @@ watch([pairInto, pairFrom], () => {
             :from="pairFrom"
             @progress="resolvePending = $event.pending"
           />
-          <p v-else-if="situation === 'already_merged'" class="hint-empty">没有可合并的新提交，无需操作。</p>
-          <p v-else-if="preview.clean && canApply" class="hint-empty">
-            没有冲突文件。落盘只写临时枝，不改你正在看的分支。
-          </p>
         </section>
 
-        <section v-if="applyResult" class="gc-glass pad next-pane fill">
+        <section v-if="applyResult" class="gc-card pad next-pane fill">
           <div class="result-head">
             <p class="gc-eyebrow">已落盘{{ applyResult.pushed ? ' · 已推送' : ' · 仅本地' }}</p>
             <span class="mono sha">{{ applyResult.tempBranch }}</span>
           </div>
           <dl class="apply-meta">
-            <div>
-              <dt>临时分支</dt>
-              <dd class="mono">{{ applyResult.tempBranch }}</dd>
-            </div>
             <div>
               <dt>提交</dt>
               <dd class="mono">{{ applyResult.commitSha.slice(0, 7) }}</dd>
@@ -649,18 +663,19 @@ watch([pairInto, pairFrom], () => {
           <p v-if="applyResult.createMrUrl" class="apply-link">
             <a :href="applyResult.createMrUrl" target="_blank" rel="noreferrer">打开创建 MR/PR 页面</a>
           </p>
-          <el-alert v-if="mrPrep?.cliError && !mrPrep.cli" type="warning" :closable="false" :title="mrPrep.cliError" />
-          <p v-if="mrPrep?.cliInstallUrl && !mrPrep.cli" class="apply-link">
-            官方下载：
-            <a :href="mrPrep.cliInstallUrl" target="_blank" rel="noreferrer">{{ mrPrep.cliInstallUrl }}</a>
-          </p>
+          <el-alert v-if="mrPrep?.cliError && !mrPrep.cli" type="warning" :closable="false">
+            {{ mrPrep.cliError }}
+            <el-button link type="primary" @click="router.push('/settings')">去 MR 配置</el-button>
+            <el-button v-if="loginWhich" link type="primary" @click="openLogin(loginWhich)">去登录</el-button>
+            <el-button link type="primary" @click="reloadCli">重新检测</el-button>
+          </el-alert>
           <div class="apply-actions">
             <el-button type="primary" @click="runCreatePr">创建 PR/MR</el-button>
             <el-button @click="runPreview">重新预演</el-button>
           </div>
         </section>
 
-        <section v-if="prResult" class="gc-glass pad next-pane">
+        <section v-if="prResult" class="gc-card pad next-pane">
           <div class="result-head">
             <p class="gc-eyebrow">{{ prResult.via === 'browser' ? 'MR 正文 · 浏览器创建页' : '已开单' }}</p>
             <span class="mono sha">{{ prResult.sourceBranch }} → {{ prResult.targetBranch }}</span>
@@ -679,10 +694,6 @@ watch([pairInto, pairFrom], () => {
                 ? '打开创建页'
                 : `已创建${prResult.number != null ? ' #' + prResult.number : ''}`
             }}</a>
-          </p>
-          <p v-if="prResult.cliInstallUrl" class="apply-link">
-            未检测到本机 CLI，请自行安装：
-            <a :href="prResult.cliInstallUrl" target="_blank" rel="noreferrer">{{ prResult.cliInstallUrl }}</a>
           </p>
           <div v-if="prResult.via === 'browser' && prResult.body?.trim()" class="pr-body">
             <header>
@@ -735,14 +746,6 @@ watch([pairInto, pairFrom], () => {
   justify-content: space-between;
   flex-shrink: 0;
 }
-.page-title {
-  margin: 0;
-}
-.head-actions {
-  display: flex;
-  align-items: center;
-  gap: var(--gc-gap);
-}
 .trail {
   display: flex;
   flex-wrap: wrap;
@@ -750,7 +753,7 @@ watch([pairInto, pairFrom], () => {
   gap: var(--gc-gap);
   flex: none;
   padding: var(--gc-gap) var(--gc-pad);
-  font-size: var(--gc-text);
+  font-size: var(--gc-fs-body);
 }
 .trail-pos {
   color: var(--el-text-color-secondary);
@@ -761,10 +764,10 @@ watch([pairInto, pairFrom], () => {
   gap: 4px;
 }
 .mine {
-  color: var(--el-color-primary);
+  color: var(--gc-purple);
 }
 .online {
-  color: var(--el-color-success);
+  color: var(--gc-accent-text);
 }
 .trail-arrow {
   color: var(--el-text-color-secondary);
@@ -773,86 +776,108 @@ watch([pairInto, pairFrom], () => {
   flex: 1;
   min-width: 8px;
 }
-.river {
+/* 合并预演卡片（与设置页 set-card 同构；.river 类名保留供 e2e 定位） */
+.set-card {
   flex: none;
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(120px, 1.1fr) minmax(0, 1fr);
-  align-items: center;
-  padding: var(--gc-pad);
-  gap: var(--gc-gap);
-}
-.lane {
-  padding: var(--gc-gap);
-  border-radius: var(--gc-radius);
-  background: var(--el-fill-color-light);
-  min-width: 0;
   display: flex;
   flex-direction: column;
+  background: var(--gc-card);
+  border: 1px solid var(--gc-line);
+  border-radius: var(--gc-radius);
+  overflow: hidden;
+}
+.card-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 36px;
+  padding: 0 var(--gc-pad);
+  background: var(--gc-page);
+  border-bottom: 1px solid var(--gc-line);
+  color: var(--gc-text-2);
+}
+.card-head h3 {
+  margin: 0;
+  font-size: var(--gc-fs-body);
+  font-weight: 600;
+  color: var(--gc-text);
+}
+.card-head .spacer {
+  flex: 1;
+}
+.card-head .chip {
+  height: 20px;
+  padding: 0 8px;
+  border-radius: var(--gc-r-tag);
+  background: var(--el-fill-color);
+  color: var(--gc-text-3);
+  font-size: var(--gc-fs-meta);
+  display: inline-flex;
+  align-items: center;
+}
+.set-body {
+  padding: var(--gc-pad);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+/* 选择行：from → into + fetch + 预演 + 状态 stamp */
+.sel-row {
+  display: flex;
+  align-items: center;
   gap: var(--gc-gap);
+  flex-wrap: wrap;
 }
-.lane small {
-  font-size: var(--gc-text);
-  color: var(--el-text-color-secondary);
+.sel-label {
+  flex: none;
+  font-size: var(--gc-fs-body);
+  font-weight: 500;
+  color: var(--gc-text-3);
 }
-.lane.theirs {
-  border-left: 3px solid var(--el-color-primary);
+.sel-label.from {
+  color: var(--gc-purple);
 }
-.lane.ours {
-  border-left: 3px solid var(--el-color-success);
+.sel-label.into {
+  color: var(--gc-accent-text);
 }
-.flow {
-  position: relative;
-  height: 80px;
-  min-width: 0;
+.sel-arrow {
+  flex: none;
+  display: inline-flex;
+  color: var(--gc-text-3);
 }
-.flow svg {
-  width: 100%;
-  height: 100%;
+.sel-row .grow {
+  flex: 1;
+  min-width: 8px;
 }
-.flow path {
-  fill: none;
-  stroke: var(--el-color-primary);
-  stroke-width: 2;
-  opacity: 0.55;
+.sel-row .fetch {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--gc-gap);
+  font-size: var(--gc-fs-body);
+  color: var(--gc-text-3);
 }
 .stamp {
-  position: absolute;
-  left: 50%;
-  top: 50%;
-  transform: translate(-50%, -50%);
+  flex: none;
   padding: 0 var(--gc-gap);
   height: var(--gc-control);
   display: inline-flex;
   align-items: center;
   border-radius: var(--gc-radius);
-  background: var(--el-bg-color);
-  border: 1px solid var(--el-border-color-lighter);
-  font-size: var(--gc-text);
+  background: var(--gc-card);
+  border: 1px solid var(--gc-line);
+  font-size: var(--gc-fs-body);
   white-space: nowrap;
 }
 .stamp.warn {
-  color: var(--el-color-danger);
-  border-color: color-mix(in srgb, var(--el-color-danger) 40%, transparent);
+  color: var(--gc-red);
+  border-color: rgba(255, 133, 133, 0.4);
 }
 .stamp.ok {
-  color: var(--el-color-success);
-  border-color: color-mix(in srgb, var(--el-color-success) 40%, transparent);
+  color: var(--gc-green);
+  border-color: rgba(86, 217, 122, 0.4);
 }
 .stamp.info {
-  color: var(--el-color-primary);
-}
-.river-tools {
-  flex: none;
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--gc-pad);
-}
-.fetch {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--gc-gap);
-  font-size: var(--gc-text);
+  color: var(--gc-accent-text);
 }
 .pad {
   padding: var(--gc-pad);
@@ -891,12 +916,7 @@ watch([pairInto, pairFrom], () => {
 }
 .empty p {
   margin: 0;
-  font-size: var(--gc-text);
-}
-.hint-empty {
-  margin: var(--gc-pad) 0 0;
-  font-size: var(--gc-text);
-  color: var(--el-text-color-secondary);
+  font-size: var(--gc-fs-body);
 }
 .grow {
   flex: 1;
@@ -911,7 +931,7 @@ watch([pairInto, pairFrom], () => {
   display: flex;
   align-items: baseline;
   gap: var(--gc-pad);
-  min-height: var(--gc-line);
+  min-height: var(--gc-row-lg);
 }
 .apply-meta dt {
   flex: none;
@@ -927,7 +947,7 @@ watch([pairInto, pairFrom], () => {
 }
 .apply-link {
   margin: var(--gc-gap) 0 0;
-  font-size: var(--gc-text);
+  font-size: var(--gc-fs-body);
 }
 .apply-actions {
   display: flex;
@@ -937,7 +957,7 @@ watch([pairInto, pairFrom], () => {
 }
 .tip {
   margin: 0;
-  font-size: var(--gc-text);
+  font-size: var(--gc-fs-body);
   color: var(--el-text-color-secondary);
   line-height: 1.5;
 }
@@ -956,7 +976,7 @@ watch([pairInto, pairFrom], () => {
   margin: 0;
 }
 .sha {
-  font-size: var(--gc-text);
+  font-size: var(--gc-fs-body);
   color: var(--el-text-color-secondary);
 }
 .mb {
@@ -981,7 +1001,7 @@ watch([pairInto, pairFrom], () => {
   overflow: auto;
   white-space: pre-wrap;
   word-break: break-word;
-  font-size: var(--gc-text);
+  font-size: var(--gc-fs-body);
   line-height: 1.5;
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 }

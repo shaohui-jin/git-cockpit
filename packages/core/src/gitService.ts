@@ -1079,25 +1079,133 @@ export class GitService extends EventEmitter {
     }
   }
 
+  /** 当前检出的分支名；游离 HEAD 时返回空串 */
+  private async currentBranchName(): Promise<string> {
+    const r = await this.runAllowFail(['branch', '--show-current']);
+    return r.stdout.trim();
+  }
+
+  /** 该分支是否已被某个 worktree 检出（含主工作区）。git 不允许同一分支检出两次 */
+  private async branchCheckedOutSomewhere(branch: string): Promise<boolean> {
+    const r = await this.runAllowFail(['worktree', 'list', '--porcelain']);
+    return r.stdout.split('\n').some((line) => line.trim() === `branch refs/heads/${branch}`);
+  }
+
+  /**
+   * 在目标分支上执行一条写命令，主工作区不切换。
+   *
+   * - 目标为空或等于当前 HEAD → 直接在仓库工作区跑，行为与改造前一致
+   * - 否则在 .git 下建一个 worktree **直接检出目标分支**，命令在里面执行
+   *
+   * 因为事前确认过目标分支没被任何 worktree 检出，git 允许在这里检出它，
+   * 命令结果直接落在该分支上，不需要临时分支、也不需要事后 update-ref。
+   * 失败（含冲突）时丢弃 worktree：命令未提交，分支 ref 不动，等同回滚。
+   */
+  private async runOnBranch(
+    into: string,
+    action: (dir: string, runGit: (args: string[]) => Promise<string>) => Promise<string>
+  ): Promise<string> {
+    const head = await this.currentBranchName();
+    if (!into || into === head) return action(this.repoPath, (args) => this.run(args));
+
+    this.validateRefName(into);
+    const exists = await this.runAllowFail(['show-ref', '--verify', '--quiet', `refs/heads/${into}`]);
+    if (exists.code !== 0) {
+      throw new GitOperationError(`目标分支不存在: ${into}`, 'REV_NOT_FOUND');
+    }
+    if (await this.branchCheckedOutSomewhere(into)) {
+      throw new GitOperationError(
+        `分支「${into}」已在其它 worktree 中检出，无法在其上推进。请先移除那个 worktree，或直接切到该分支再操作。`,
+        'BRANCH_CHECKED_OUT'
+      );
+    }
+
+    // worktree 放 .git 下：repo 内但不在工作区，不会被 git status 看到，也不污染用户的目录树
+    const parent = await mkdtemp(path.join(this.gitDir, 'gc-wt-'));
+    const wtPath = path.join(parent, 'wt');
+    const runGit = async (args: string[]): Promise<string> => {
+      const res = await this.enqueue(() => spawnGit(wtPath, args));
+      if (res.code !== 0) {
+        throw new GitOperationError(
+          (res.stderr || res.stdout).trim() || `git ${args.join(' ')} 失败`,
+          'WORKTREE_OP_FAILED'
+        );
+      }
+      return res.stdout;
+    };
+
+    try {
+      const add = await this.runAllowFail(['worktree', 'add', wtPath, into]);
+      if (add.code !== 0) {
+        throw new GitOperationError(
+          `无法为 ${into} 创建 worktree：${(add.stderr || add.stdout).trim()}`,
+          'WORKTREE_ADD_FAILED'
+        );
+      }
+      const before = (await runGit(['rev-parse', 'HEAD'])).trim();
+      const out = await action(wtPath, runGit);
+      const after = (await runGit(['rev-parse', 'HEAD'])).trim();
+      if (after !== before) {
+        this.emit('changed', { repoPath: this.repoPath, command: [`branch ${into} -> ${after.slice(0, 7)}`] });
+      }
+      return out;
+    } finally {
+      await this.runAllowFail(['worktree', 'remove', '--force', wtPath]);
+      await rm(parent, { recursive: true, force: true }).catch(() => undefined);
+      await this.runAllowFail(['worktree', 'prune']);
+    }
+  }
+
   /** 合并分支（普通合并，不 --no-ff，不 --squash） */
-  async merge(branchName: string, options: { dryRun?: boolean } = {}): Promise<WritePreview | string> {
+  async merge(branchName: string, options: { dryRun?: boolean; into?: string } = {}): Promise<WritePreview | string> {
     this.validateRefName(branchName);
+    const into = options.into?.trim();
     const cmd = ['merge', branchName];
-    if (options.dryRun)
-      return GitService.preview(cmd, 'high', undefined, `将合并分支 ${branchName} 到当前分支（可能产生冲突）`);
+
+    if (options.dryRun) {
+      const head = await this.currentBranchName();
+      const elsewhere = Boolean(into) && into !== head;
+      return GitService.preview(
+        cmd,
+        'high',
+        undefined,
+        elsewhere
+          ? `将在独立 worktree 中把 ${branchName} 合并进 ${into}（主工作区不切换，可能产生冲突）`
+          : `将合并分支 ${branchName} 到当前分支（可能产生冲突）`
+      );
+    }
+
     await this.prepareWrite();
     try {
-      const out = await this.run(cmd);
-      // simple-git 的 raw() 对 merge 冲突（git 退出码 1）不会 reject，需主动检测输出
-      if (/CONFLICT|Automatic merge failed/.test(out)) {
-        throw new GitOperationError(`合并 ${branchName} 产生冲突，请解决冲突后提交`, 'MERGE_CONFLICT');
-      }
-      this.emit('changed', { repoPath: this.repoPath, command: cmd });
-      return out;
+      return await this.runOnBranch(into ?? '', async (_dir, runGit) => {
+        let out: string;
+        try {
+          out = await runGit(cmd);
+        } catch (e) {
+          // runGit 对非零退出统一抛 WORKTREE_OP_FAILED，这里还原成冲突语义
+          const text = e instanceof GitOperationError ? e.message : String(e);
+          if (/CONFLICT|Automatic merge failed|would be overwritten/i.test(text)) {
+            throw new GitOperationError(
+              `合并 ${branchName} 产生冲突，已回滚（${into || '当前分支'} 未改动）`,
+              'MERGE_CONFLICT'
+            );
+          }
+          throw e;
+        }
+        // simple-git 的 raw() 对 merge 冲突（退出码 1）不会 reject，需主动看输出
+        if (/CONFLICT|Automatic merge failed/.test(out)) {
+          throw new GitOperationError(
+            `合并 ${branchName} 产生冲突，已回滚（${into || '当前分支'} 未改动）`,
+            'MERGE_CONFLICT'
+          );
+        }
+        return out;
+      });
     } catch (err) {
+      if (err instanceof GitOperationError) throw err;
       const msg = String((err as Error).message ?? '');
       if (/conflict|CONFLICT/.test(msg)) {
-        throw new GitOperationError(`合并 ${branchName} 产生冲突，请解决冲突后提交`, 'MERGE_CONFLICT');
+        throw new GitOperationError(`合并 ${branchName} 产生冲突，已回滚（目标分支未改动）`, 'MERGE_CONFLICT');
       }
       throw new GitOperationError(this.extractGitMessage(msg), 'GIT_MERGE_FAILED');
     }
@@ -1127,7 +1235,9 @@ export class GitService extends EventEmitter {
   }
 
   /** git pull（非强制） */
-  async pull(options: { dryRun?: boolean; remote?: string; branch?: string } = {}): Promise<WritePreview | string> {
+  async pull(
+    options: { dryRun?: boolean; remote?: string; branch?: string; into?: string } = {}
+  ): Promise<WritePreview | string> {
     const cmd = ['pull'];
     if (options.remote) {
       this.validateRefName(options.remote);
@@ -1137,16 +1247,53 @@ export class GitService extends EventEmitter {
         cmd.push(options.branch);
       }
     }
-    if (options.dryRun) return GitService.preview(cmd, 'medium', undefined, '将从远程拉取并合并更改');
+    const into = options.into?.trim();
+
+    if (options.dryRun) {
+      const head = await this.currentBranchName();
+      const elsewhere = Boolean(into) && into !== head;
+      return GitService.preview(
+        cmd,
+        'medium',
+        undefined,
+        elsewhere
+          ? `将在独立 worktree 中拉取并合并到 ${into}（主工作区不切换）`
+          : '将从远程拉取并合并更改'
+      );
+    }
+
     await this.prepareWrite();
     try {
-      const out = await this.run(cmd);
-      this.emit('changed', { repoPath: this.repoPath, command: cmd });
-      return out;
+      return await this.runOnBranch(into ?? '', async (_dir, runGit) => {
+        let out: string;
+        try {
+          out = await runGit(cmd);
+        } catch (e) {
+          const text = e instanceof GitOperationError ? e.message : String(e);
+          if (/conflict|CONFLICT/i.test(text)) {
+            throw new GitOperationError(
+              `拉取产生冲突，已回滚（${into || '当前分支'} 未改动）`,
+              'PULL_CONFLICT'
+            );
+          }
+          if (/no tracking information for the current branch/i.test(text)) {
+            throw new GitOperationError('当前分支没有上游，无法拉取', 'NO_UPSTREAM');
+          }
+          throw e;
+        }
+        if (/conflict|CONFLICT/.test(out)) {
+          throw new GitOperationError(
+            `拉取产生冲突，已回滚（${into || '当前分支'} 未改动）`,
+            'PULL_CONFLICT'
+          );
+        }
+        return out;
+      });
     } catch (err) {
+      if (err instanceof GitOperationError) throw err;
       const msg = String((err as Error).message ?? '');
       if (/conflict|CONFLICT/.test(msg)) {
-        throw new GitOperationError('拉取产生冲突，请解决冲突后提交', 'PULL_CONFLICT');
+        throw new GitOperationError('拉取产生冲突，已回滚（目标分支未改动）', 'PULL_CONFLICT');
       }
       if (/no tracking information for the current branch/i.test(msg)) {
         throw new GitOperationError('当前分支没有上游，无法拉取', 'NO_UPSTREAM');
@@ -1470,31 +1617,84 @@ export class GitService extends EventEmitter {
     return this.runContinue(cmd, 'GIT_REBASE_CONTINUE_FAILED', 'rebase --continue 失败，请确认冲突已全部暂存');
   }
 
-  /** 把一个提交拣到当前分支。一次一个，不跳过空提交。 */
-  async cherryPick(commit: string): Promise<string> {
+  /**
+   * 把一个提交拣到目标分支。一次一个，不跳过空提交。
+   * 指定 into 且不是当前分支时，在独立 worktree 中执行，主工作区不切换。
+   */
+  async cherryPick(commit: string, options: { into?: string } = {}): Promise<string> {
     this.validateRefName(commit);
-    const op = await this.detectWorkspaceOperation();
-    if (op !== 'none') {
-      throw new GitOperationError(`工作区正在 ${op}，先继续或中止`, 'WORKSPACE_BUSY');
+    const into = options.into?.trim();
+    const head = await this.currentBranchName();
+    const elsewhere = Boolean(into) && into !== head;
+
+    // 只有落在主工作区时才检查工作区是否卡在别的操作里；
+    // worktree 是干净新建的，不受主工作区状态影响。
+    if (!elsewhere) {
+      const op = await this.detectWorkspaceOperation();
+      if (op !== 'none') {
+        throw new GitOperationError(`工作区正在 ${op}，先继续或中止`, 'WORKSPACE_BUSY');
+      }
     }
-    const ancestor = await this.runAllowFail(['merge-base', '--is-ancestor', commit, 'HEAD']);
-    if (ancestor.code === 0) {
-      throw new GitOperationError('这个提交已经在当前分支里', 'ALREADY_CONTAINED');
-    }
+
     await this.prepareWrite();
     const cmd = ['cherry-pick', commit];
     try {
-      const out = await this.run(cmd);
-      this.emit('changed', { repoPath: this.repoPath, command: cmd });
-      return out;
+      return await this.runOnBranch(into ?? '', async (dir, runGit) => {
+        // 已在目标分支历史里就别重复拣；这一步必须在目标分支上下文里判断
+        const contained = await this.enqueue(() => spawnGit(dir, ['merge-base', '--is-ancestor', commit, 'HEAD']));
+        if (contained.code === 0) {
+          throw new GitOperationError('这个提交已经在目标分支里', 'ALREADY_CONTAINED');
+        }
+
+        const before = (await runGit(['rev-parse', 'HEAD'])).trim();
+        let out: string;
+        try {
+          out = await runGit(cmd);
+        } catch (e) {
+          const text = e instanceof GitOperationError ? e.message : String(e);
+          if (/now empty|nothing to commit/i.test(text)) {
+            throw new GitOperationError(
+              elsewhere ? '拣选结果是空提交，已回滚（目标分支未改动）' : '拣选结果是空提交。没有跳过，请中止这次拣选。',
+              'CHERRY_PICK_EMPTY'
+            );
+          }
+          if (/conflict|CONFLICT|could not apply/i.test(text)) {
+            throw new GitOperationError(
+              elsewhere ? '拣选产生冲突，已回滚（目标分支未改动）' : '拣选产生冲突，请在网页三栏选边后继续',
+              'CHERRY_PICK_CONFLICT'
+            );
+          }
+          throw e;
+        }
+        if (/CONFLICT|could not apply/i.test(out)) {
+          throw new GitOperationError(
+            elsewhere ? '拣选产生冲突，已回滚（目标分支未改动）' : '拣选产生冲突，请在网页三栏选边后继续',
+            'CHERRY_PICK_CONFLICT'
+          );
+        }
+        const after = (await runGit(['rev-parse', 'HEAD'])).trim();
+        if (after === before) {
+          throw new GitOperationError(
+            elsewhere ? '拣选没有产生新提交，已回滚（目标分支未改动）' : '拣选没有产生新提交',
+            'CHERRY_PICK_EMPTY'
+          );
+        }
+        return out;
+      });
     } catch (err) {
-      const now = await this.detectWorkspaceOperation();
-      if (now === 'cherry-pick') {
-        throw new GitOperationError('拣选产生冲突，请在网页三栏选边后继续', 'CHERRY_PICK_CONFLICT');
-      }
+      if (err instanceof GitOperationError) throw err;
       const msg = String((err as Error).message ?? '');
       if (/now empty|nothing to commit/i.test(msg)) {
-        throw new GitOperationError('拣选结果是空提交。没有跳过，请中止这次拣选。', 'CHERRY_PICK_EMPTY');
+        throw new GitOperationError(
+          elsewhere ? '拣选结果是空提交，已回滚（目标分支未改动）' : '拣选结果是空提交。没有跳过，请中止这次拣选。',
+          'CHERRY_PICK_EMPTY'
+        );
+      }
+      if (/conflict|CONFLICT/i.test(msg)) {
+        throw new GitOperationError(
+          elsewhere ? '拣选产生冲突，已回滚（目标分支未改动）' : '拣选产生冲突，请在网页三栏选边后继续',
+          'CHERRY_PICK_CONFLICT'
+        );
       }
       throw new GitOperationError(this.extractGitMessage(msg), 'GIT_CHERRY_PICK_FAILED');
     }

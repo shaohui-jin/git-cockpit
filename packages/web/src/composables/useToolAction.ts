@@ -48,15 +48,16 @@ export function useToolAction(repoId: () => number | null) {
     }
   }
 
-  /** 用户确认后执行真实操作 */
-  async function executeConfirmed(): Promise<ToolExecResult | null> {
+  /** 用户确认后执行真实操作。backupBranch 仅在高风险确认框取消勾选时为 false。 */
+  async function executeConfirmed(backupBranch?: boolean): Promise<ToolExecResult | null> {
     const id = repoId();
     const action = pending.value;
     if (id === null || !action) return null;
     executing.value = true;
     confirmVisible.value = false;
     try {
-      const exec = await api.runTool(id, action.tool, action.params);
+      const params = backupBranch === false ? { ...action.params, backupBranch: false } : action.params;
+      const exec = await api.runTool(id, action.tool, params);
       if (!exec.success) {
         handleFailure(exec);
         return exec;
@@ -89,7 +90,7 @@ export function useToolAction(repoId: () => number | null) {
         ElMessageBox.confirm(
           `操作 ${exec.tool} 属于高风险操作，当前默认禁用，需要在设置中开启后才能执行。是否前往设置？`,
           '该工具已禁用',
-          { confirmButtonText: '去开启', cancelButtonText: '取消', type: 'warning' }
+          { confirmButtonText: '去开启', cancelButtonText: '取消', type: 'warning', closeOnClickModal: false }
         )
           .then(() => router.push({ path: '/settings', query: { tab: 'git' } }))
           .catch(() => undefined);
@@ -102,7 +103,8 @@ export function useToolAction(repoId: () => number | null) {
       ElMessageBox.confirm(exec.error.message || '当前域名尚未配置 Token。', '未配置 Token', {
         confirmButtonText: '去 MR 配置',
         cancelButtonText: '取消',
-        type: 'warning'
+        type: 'warning',
+        closeOnClickModal: false
       })
         .then(() => router.push({ path: '/settings' }))
         .catch(() => undefined);

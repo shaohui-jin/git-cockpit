@@ -6,14 +6,16 @@ type Args = Record<string, unknown> & { repoPath?: string; dryRun?: boolean };
 export const syncCapabilities: Capability[] = [
   {
     name: 'git_pull',
-    description: '从远程拉取并合并（非强制）。远程有冲突将提示。支持 dry_run 预览。',
+    description:
+      '从远程拉取并合并（非强制）。目标缺省为当前分支；指定非当前分支时在独立 worktree 中执行，主工作区不切换。远程有冲突将整条回滚。支持 dry_run 预览。',
     risk: 'write',
     schema: S.GitPullSchema,
     handler: async (args: Args, ctx) =>
       ctx.git.pull({
         dryRun: args.dryRun as boolean | undefined,
         remote: args.remote as string | undefined,
-        branch: args.branch as string | undefined
+        branch: args.branch as string | undefined,
+        into: args.into as string | undefined
       })
   },
   {
