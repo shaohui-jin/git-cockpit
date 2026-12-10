@@ -6,18 +6,20 @@ type Args = Record<string, unknown> & { repoPath?: string; dryRun?: boolean };
 export const cherryPickCapabilities: Capability[] = [
   {
     name: 'git_cherry_pick',
-    description: '把一个提交拣到当前分支。一次一个。冲突留在工作区，去网页三栏选边。',
+    description:
+      '把一个提交拣到目标分支。一次一个。目标缺省为当前分支；指定非当前分支时在独立 worktree 中执行，主工作区不切换，冲突则整条回滚。',
     risk: 'write',
     schema: S.GitCherryPickSchema,
     handler: async (args: Args, ctx) => {
+      const into = args.into as string | undefined;
       if (args.dryRun) {
         return {
           dryRun: true,
           command: `git cherry-pick ${args.commit}`,
-          summary: `拣选 ${args.commit} 到当前分支`
+          summary: into ? `拣选 ${args.commit} 到 ${into}` : `拣选 ${args.commit} 到当前分支`
         };
       }
-      return ctx.git.cherryPick(String(args.commit));
+      return ctx.git.cherryPick(String(args.commit), { into });
     }
   },
   {

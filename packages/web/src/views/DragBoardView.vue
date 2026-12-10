@@ -348,10 +348,11 @@ const catalogGroups = computed(() => {
   return groups;
 });
 
-/** 左栏真正列出的分支数。`origin` 这种不含 `/` 的远程 HEAD 短名不计入，搜索也不改变这个总数 */
-const catalogCount = computed(
-  () => branches.value.filter((b) => !b.remote || b.name.includes('/')).length
-);
+/**
+ * 左栏分支数 = 实际渲染出来的条目数。
+ * 直接取 catalogGroups 的条目总和，避免与列表用两套过滤规则时对不上。
+ */
+const catalogCount = computed(() => catalogGroups.value.reduce((n, g) => n + g.items.length, 0));
 
 /* ---------------- 数据装载 ---------------- */
 
@@ -1140,19 +1141,14 @@ function queuedFor(l: { from: string; commit?: string }, target: string): EdgeDr
  * 真实工具都作用于「当前分支」，所以落点不是 HEAD 时要先检出。
  * 检出与操作分成两步，总确认里能看到实际跑几步。
  */
+/**
+ * 队列项要执行的步骤。
+ *
+ * 目标不是当前 HEAD 时不再插一步 git switch：把落点作为 `into` 传下去，
+ * 核心层会在独立 worktree 里检出目标分支执行，主工作区全程不切分支。
+ */
 function stepsForQueued(d: EdgeDraft): QueuedStep[] {
   const steps: QueuedStep[] = [];
-  const toIsHead = metaOf(d.to)?.isCurrent ?? false;
-
-  /** 需要落到 to 分支上执行时，先补一步检出 */
-  const ensureOn = (): void => {
-    if (toIsHead) return;
-    steps.push({
-      tool: 'git_checkout',
-      params: { branch: d.to },
-      command: `git switch ${d.to}`
-    });
-  };
 
   if (d.kind === 'push') {
     // 推送不切分支：git_push 取 branch 参数
@@ -1170,29 +1166,26 @@ function stepsForQueued(d: EdgeDraft): QueuedStep[] {
   const rb = d.from.split('/').slice(1).join('/');
 
   if (d.kind === 'cherry_pick') {
-    ensureOn();
     steps.push({
       tool: 'git_cherry_pick',
-      params: { commit: d.commit },
+      params: { commit: d.commit, into: d.to },
       command: `git cherry-pick ${d.commit}`
     });
     return steps;
   }
 
   if (d.kind === 'pull') {
-    ensureOn();
     steps.push({
       tool: 'git_pull',
-      params: { remote, branch: rb },
+      params: { remote, branch: rb, into: d.to },
       command: `git pull ${remote} ${rb}`
     });
     return steps;
   }
 
-  ensureOn();
   steps.push({
     tool: 'git_merge',
-    params: { branch: d.from },
+    params: { branch: d.from, into: d.to },
     command: `git merge ${d.from}`
   });
   return steps;
@@ -1710,7 +1703,15 @@ async function refreshAfterRun(): Promise<void> {
   }
 }
 
-/** 冲突停下后，人工去编辑器解决，回来点这里：先只读预演，再决定跳过还是重跑 */
+/**
+ * 冲突停下后点「重新检查并继续」。
+ *
+ * worktree 方案下失败即回滚，主工作区不会留下冲突，所以这里不读工作区状态，
+ * 只用只读预演判断这一步现在还能不能跑：
+ * - 已经合过（from 已在 into 历史里）→ 跳过，记为已解决
+ * - 预演仍冲突 → 提示先去合并页选边，不清队列
+ * - 其余（已干净 / 无法预演）→ 直接重跑这条
+ */
 async function resumeQueue(): Promise<void> {
   const op = queue.value.find((q) => q.id === blockedId.value);
   if (!op) {
@@ -1723,24 +1724,24 @@ async function resumeQueue(): Promise<void> {
   runningId.value = op.id;
   await nextTick();
   try {
-    const verdict = await checkResolved(op);
+    const verdict = await checkResolvable(op);
     runningId.value = '';
-    if (verdict === 'resolved') {
-      // 人工已经把它合上了：不重跑，直接记成已解决
+    if (verdict === 'done') {
+      // 目标分支上已经有了：不重跑，直接记成已解决
       solvedIds.value = [...solvedIds.value, op.id];
       finishQueued(op);
       blockedId.value = '';
       skippedIds.value = [];
-      ElMessage.success('这一步已由人工解决，跳过继续');
+      ElMessage.success('这一步的目标分支已包含该改动，跳过继续');
       await refreshAfterRun();
       await runQueue();
       return;
     }
     if (verdict === 'conflicts') {
-      ElMessage.warning('还在冲突中，请先解决再点继续');
+      ElMessage.warning('这一步仍会冲突，请先在合并页预演并选边，再回来重试');
       return;
     }
-    // 判定不了（非合并类）或已是干净状态：直接重跑这条
+    // 已干净或无法预演：直接重跑这条
     await runQueue();
   } catch {
     runningId.value = '';
@@ -1749,19 +1750,18 @@ async function resumeQueue(): Promise<void> {
 }
 
 /**
- * 判断冲突那一步是否已被人工解决。
- * 合并/拉取用只读预演；其他类型无法预演，返回 unknown。
+ * 判断停下那一步现在能不能跑。
+ * 只读预演，不碰任何工作区（worktree 失败已回滚，主工作区没有遗留冲突可查）。
  */
-async function checkResolved(op: CanvasEdge): Promise<'resolved' | 'conflicts' | 'unknown'> {
+async function checkResolvable(op: CanvasEdge): Promise<'done' | 'conflicts' | 'unknown'> {
   const id = repos.currentId;
   if (id === null) return 'unknown';
+  // 只对「合进本地分支」这类能预演的操作用预演判断
   if (op.kind !== 'merge' && op.kind !== 'pull') return 'unknown';
-  if (metaOf(op.to)?.remote) return 'unknown';
+  if (op.direct || metaOf(op.to)?.remote) return 'unknown';
   try {
     const res = await api.mergeRehearse(id, { into: op.to, from: op.from, fetch: false });
-    // 人工解决后，from 已经在 into 的历史里：alreadyUpToDate，或预演已是干净的
-    if (res.alreadyUpToDate || res.situation === 'already_merged') return 'resolved';
-    if (res.outcome === 'clean' && res.conflictFiles.length === 0) return 'resolved';
+    if (res.alreadyUpToDate || res.situation === 'already_merged') return 'done';
     if (res.outcome === 'conflicts') return 'conflicts';
     return 'unknown';
   } catch {
@@ -1773,7 +1773,7 @@ async function checkResolved(op: CanvasEdge): Promise<'resolved' | 'conflicts' |
  * 逐条执行队列。
  *
  * 冲突处理：遇冲突立即停，前面已成功的保留，
- * 剩余标「未执行」不清空，等人工在工作区解决后点「继续执行」。
+ * 剩余标「未执行」不清空；该步已回滚，可在合并页选边后点「重新检查并继续」。
  * 不自动跳过、不自动中止。
  */
 async function runQueue(): Promise<void> {
@@ -1786,6 +1786,20 @@ async function runQueue(): Promise<void> {
   if (!blockedId.value && !(await confirmQueueOnce())) return;
   sealHistory();
 
+  // 整批前抓一次：来源若是 origin/* 才合得到最新；失败只警告，不阻断整批
+  const repoId = repos.currentId;
+  if (repoId !== null && remotes.value.length) {
+    try {
+      const remote = remotes.value.some((r) => r.name === fetchRemote.value)
+        ? fetchRemote.value
+        : (remotes.value[0]?.name ?? 'origin');
+      const res = await api.runTool(repoId, 'git_fetch', { remote });
+      if (!res.success) ElMessage.warning(`执行前抓取 ${remote} 失败，将按本地记录继续`);
+    } catch {
+      ElMessage.warning('执行前抓取失败，将按本地记录继续');
+    }
+  }
+
   const snapshot = [...queue.value];
   for (const op of snapshot) {
     if (!queue.value.some((q) => q.id === op.id)) continue;
@@ -1797,7 +1811,7 @@ async function runQueue(): Promise<void> {
       blockedId.value = op.id;
       const idx = queue.value.findIndex((q) => q.id === op.id);
       skippedIds.value = queue.value.slice(idx + 1).map((q) => q.id);
-      ElMessage.warning('这一步有冲突，已停下。解决后点「继续执行」');
+      ElMessage.warning('这一步有冲突，已回滚（目标分支未改动）。请在合并页预演并选边后重试');
       return;
     }
     if (result === 'failed') {
@@ -1999,16 +2013,21 @@ function pushBranch(localName: string, remoteName: string): void {
   );
 }
 
-/** 拉取：目标不是 HEAD 时先检出，合成「检出 + 拉取」两步 */
+/** 拉取：直接把目标分支作为 into 传下去，核心层在 worktree 里执行，不需要先检出 */
 function pullInto(localName: string, remoteName: string): void {
   const remote = remoteName.split('/')[0] ?? 'origin';
   const remoteBranch = remoteName.split('/').slice(1).join('/');
-  const steps: QueuedStep[] = [];
-  if (headName.value !== localName) {
-    steps.push({ tool: 'git_checkout', params: { branch: localName }, command: `git switch ${localName}` });
-  }
-  steps.push({ tool: 'git_pull', params: { remote, branch: remoteBranch }, command: `git pull ${remote} ${remoteBranch}` });
-  enqueueDirect(`把 ${remoteName} 拉取到 ${localName}`, steps, { opKey: localName });
+  enqueueDirect(
+    `把 ${remoteName} 拉取到 ${localName}`,
+    [
+      {
+        tool: 'git_pull',
+        params: { remote, branch: remoteBranch, into: localName },
+        command: `git pull ${remote} ${remoteBranch}`
+      }
+    ],
+    { opKey: localName }
+  );
 }
 
 /** 抓取：全仓级，不对应某一条分支，所以只进操作流、不标卡片 */
@@ -2993,10 +3012,10 @@ onBeforeUnmount(() => {
                       {{ si + 1 }}. {{ st.command }}
                     </span>
                     <span v-if="!q.steps?.length" class="q-cmd mono">{{ q.command }}</span>
-                    <span v-if="blockedId === q.id" class="q-state danger">冲突，待人工解决</span>
+                    <span v-if="blockedId === q.id" class="q-state danger">冲突，已回滚</span>
                     <span v-else-if="runningId === q.id" class="q-state">执行中…</span>
                     <span v-else-if="skippedIds.includes(q.id)" class="q-state muted">未执行</span>
-                    <span v-else-if="solvedIds.includes(q.id)" class="q-state ok">已解决（人工）</span>
+                    <span v-else-if="solvedIds.includes(q.id)" class="q-state ok">已包含，已跳过</span>
                   </span>
                   <span class="q-actions">
                     <button
@@ -3013,12 +3032,12 @@ onBeforeUnmount(() => {
               </div>
               <p v-else class="queue-empty">画布上连一条线就会加到这里。连完一批再点「执行全部」，中途不逐步执行。</p>
 
-              <!-- 冲突停下：人工解决后从这里继续 -->
+              <!-- 冲突停下：该步已回滚，主工作区与被操作分支均未改动 -->
               <div v-if="blockedId" class="queue-conflict">
-                <b>第 {{ queue.findIndex((q) => q.id === blockedId) + 1 }} 项冲突，已停下。</b>
-                <span>在编辑器解决后点「继续执行」：会先预演这一步，已合上就跳过，不重复合并。</span>
+                <b>第 {{ queue.findIndex((q) => q.id === blockedId) + 1 }} 项有冲突，已停下。</b>
+                <span>这一步已回滚，目标分支未改动。可在合并页预演并选边后，点「重新检查并继续」。</span>
                 <div class="queue-conflict-actions">
-                  <el-button size="small" type="primary" @click="resumeQueue">继续执行</el-button>
+                  <el-button size="small" type="primary" @click="resumeQueue">重新检查并继续</el-button>
                   <el-button size="small" @click="clearQueue">放弃剩余</el-button>
                 </div>
               </div>

@@ -108,11 +108,14 @@ export const mergeCapabilities: Capability[] = [
   {
     name: 'git_merge',
     description:
-      '把指定分支合并到当前分支（普通合并）。产生冲突时停止，不要选边、不要用本工具冒充预演。支持 dry_run 预览。',
+      '把指定分支合并进目标分支（普通合并）。目标缺省为当前分支；指定非当前分支时在独立 worktree 中执行，主工作区不切换。产生冲突时整条回滚，目标分支不变。支持 dry_run 预览。',
     risk: 'write',
     schema: S.GitMergeSchema,
     handler: async (args: Args, ctx) =>
-      ctx.git.merge(args.branch as string, { dryRun: args.dryRun as boolean | undefined })
+      ctx.git.merge(args.branch as string, {
+        dryRun: args.dryRun as boolean | undefined,
+        into: args.into as string | undefined
+      })
   },
   {
     name: 'git_merge_abort',
