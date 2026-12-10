@@ -1,12 +1,16 @@
 <script setup lang="ts">
 /**
- * 拖拽页 · 可交互拦截演示
+ * 拖拽页：工作区模式 + 画布模式。
  *
- * 画布是卡片 + 连线：卡片从左侧候选列表拖进来，连线表示操作
- * （本地 → 本地 = 合并，本地 → 远程 = 推送，远程 → 本地 = 拉取，提交 → 本地 = 拣选）。
- * 每条线先在页内生成一条「意图」，经确认框拦截后才改这一页的模拟状态；
- * 不调用任何写接口，真实仓库不受影响。
- * 结构按真实实现预留：意图 = 工具名 + 参数 + 将执行的命令，确认后换成真实 executeTool。
+ * 两条路分工不同，不要混：
+ * - 工作区模式（左栏文件换区、右栏提交/Stash）：针对**当前分支**的即时操作，
+ *   点一下就 dry-run → 确认 → 真执行，不排队。
+ * - 画布模式：跨分支的**批量**处理，连线先进「操作流」排队，
+ *   点「执行全部」时统一出脚本预览再逐条执行，支持排序、撤销、冲突续跑。
+ * - 左栏对单个分支的操作（检出/合并/推送/拉取/删除/打标签/Fetch）：即时执行，
+ *   一次操作一个确认框，不进操作流。
+ *
+ * 全部走 `api.runTool`，不再有页内模拟。
  */
 import { computed, h, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import type { VNode } from 'vue';
@@ -14,12 +18,27 @@ import { ElMessage, ElMessageBox } from 'element-plus';
 import GcIcon from '@/components/GcIcon.vue';
 import ConfirmDialog from '@/components/ConfirmDialog.vue';
 import * as api from '@/api/client';
-import type { RemoteInfo, WritePreview } from '@/api/types';
+import type { RemoteInfo } from '@/api/types';
 import { useReposStore } from '@/stores/repos';
+import { useToolAction } from '@/composables/useToolAction';
 
 const repos = useReposStore();
 
-/* ---------------- 模拟状态 ---------------- */
+/**
+ * 工作区模式的写操作（暂存 / 取消暂存 / 提交 / Stash）走真实执行：
+ * useToolAction 自带 dry-run 预览 → 确认框 → runTool，并处理
+ * PERMISSION_DENIED（引导去设置开启）与 NO_TOKEN（引导去 MR 配置）。
+ * 画布与左栏右键另有自己的确认流程，二者不共用 confirmVisible。
+ */
+const {
+  confirmVisible: wsConfirmVisible,
+  pending: wsPending,
+  previewAndConfirm: wsPreviewAndConfirm,
+  executeConfirmed: wsExecuteConfirmed,
+  cancel: wsCancel
+} = useToolAction(() => repos.currentId);
+
+/* ---------------- 页面状态模型 ---------------- */
 
 interface SimCommit {
   sha: string;
@@ -31,7 +50,7 @@ interface SimBranch {
   remote: boolean;
   /** 新提交在前 */
   commits: SimCommit[];
-  /** 演示里用来说明「本地领先远程几个提交」 */
+  /** 本地领先远程的提交数 */
   ahead: number;
   tracking?: string;
 }
@@ -42,10 +61,10 @@ interface SimFile {
   status: string;
 }
 
-/** 一张卡片上的标签（`git_tag_create`） */
+/** 一张卡片上的标签：来自真实 `git_tag_list`，commit 是完整 sha */
 interface SimTag {
   name: string;
-  branch: string;
+  commit: string;
 }
 
 /** 画布上的卡片 */
@@ -82,6 +101,13 @@ interface CanvasEdge {
   tool?: string;
   command?: string;
   time?: string;
+  /**
+   * 左栏单分支操作（检出 / 删除 / 打标签等）：只进操作流排队，
+   * 不画连线，也不参与提交重放。
+   */
+  direct?: boolean;
+  /** direct 操作作用的分支名：卡片据此显示「待执行 / 已执行」标记 */
+  opKey?: string;
 }
 
 interface EdgeDraft {
@@ -115,6 +141,22 @@ interface BaseState {
 
 const meta = ref<BranchMeta[]>([]);
 const base = ref<Map<string, BaseState>>(new Map());
+/**
+ * 「展开更多」会把 base 里该分支换成本分支的完整历史。
+ * 这里记下展开前的样子：清空画布时还原，再次拖入才和第一次一致。
+ * 任何真实改动 base 的入口都会作废它，避免清空画布把真实变更一起回滚。
+ */
+const expandBackup = new Map<string, BaseState>();
+
+function cloneState(st: BaseState): BaseState {
+  return { commits: st.commits.map((c) => ({ ...c })), ahead: st.ahead };
+}
+
+/** 别的入口改写了 base：备份已不代表首次装载的样子，作废 */
+function dropExpandBackup(): void {
+  expandBackup.clear();
+}
+
 /** 已执行的连线操作，按发生顺序；进入重放，卡片上的提交由它算出来 */
 const ops = ref<CanvasEdge[]>([]);
 /** 待执行的连线操作：只排队，不参与重放，也不改卡片上的提交 */
@@ -172,7 +214,7 @@ const operation = ref<'none' | 'merge' | 'rebase' | 'cherry-pick'>('none');
 const commitMessage = ref('');
 /** 工作区模式里勾选的文件路径（用于整批拖到暂存/更改） */
 const pickedFiles = ref<string[]>([]);
-/** 标签：`git_tag_create` 只在本页记一条 */
+/** 标签：来自真实 `git_tag_list` */
 const tags = ref<SimTag[]>([]);
 /** 弹出输入用的小对话框（新建分支 / 打标签） */
 const askDialog = ref<{ open: boolean; kind: 'branch' | 'tag'; branch: string; value: string }>({
@@ -208,6 +250,9 @@ function workOf(work: WorkMap, name: string): BaseState | undefined {
 
 /** 把一条操作作用到 work 上。和真实工具语义一致，但只改内存 */
 function applyOp(work: WorkMap, op: CanvasEdge): void {
+  // 左栏单分支操作不参与提交重放：它们改的是分支本身（检出/删除/标签），
+  // 不是「把 A 合进 B」这类提交搬运
+  if (op.direct) return;
   const from = workOf(work, op.from);
   const to = workOf(work, op.to);
   if (!from || !to) return;
@@ -257,8 +302,9 @@ const branches = computed<SimBranch[]>(() => {
 /**
  * 画布上要画的所有线 = 已执行（实线）+ 待执行（虚线）。
  * 两者都画出来，人才看得出"这条线已经排上队了但还没生效"。
+ * 左栏的单分支操作（direct）不画线，只出现在右侧操作流里。
  */
-const edges = computed<CanvasEdge[]>(() => [...ops.value, ...queue.value]);
+const edges = computed<CanvasEdge[]>(() => [...ops.value, ...queue.value].filter((e) => !e.direct));
 
 /** 待执行的条目（虚线样式用） */
 const queuedIds = computed(() => new Set(queue.value.map((q) => q.id)));
@@ -309,18 +355,11 @@ const catalogCount = computed(
 
 /* ---------------- 数据装载 ---------------- */
 
-let shaSeq = 0;
-function simSha(): string {
-  shaSeq += 1;
-  return `s${String(100000 + shaSeq).slice(-6)}`;
-}
-
 function shortSha(s: string): string {
   return s.slice(0, 7);
 }
 
 function seedSample(): void {
-  shaSeq = 0;
   const sample: Array<{ name: string; remote: boolean; tracking?: string; ahead: number; commits: SimCommit[] }> = [
     {
       name: 'origin/main',
@@ -392,6 +431,9 @@ function seedSample(): void {
   ];
   remotes.value = [{ name: 'origin', fetchUrl: 'git@example.com:acme/demo.git', pushUrl: null }];
   fetchRemote.value = 'origin';
+  commitDepth.value = {};
+  historyLoaded.value = new Set();
+  dropExpandBackup();
   loadBoard();
 }
 
@@ -404,6 +446,16 @@ interface Snapshot {
   operation: 'none' | 'merge' | 'rebase' | 'cherry-pick';
 }
 
+/** 读真实标签。与快照分开，避免每次重读都牵动快照的调用方 */
+async function loadTags(id: number): Promise<void> {
+  try {
+    const list = await api.listTags(id);
+    tags.value = list.map((t) => ({ name: t.name, commit: t.commit }));
+  } catch {
+    /* 读不到标签不影响主流程 */
+  }
+}
+
 async function readSnapshot(id: number): Promise<Snapshot> {
   const [branchRes, status, graph, remoteList] = await Promise.all([
     api.listBranches(id),
@@ -413,11 +465,23 @@ async function readSnapshot(id: number): Promise<Snapshot> {
   ]);
   const subjectOf = new Map((graph?.nodes ?? []).map((n) => [n.sha, n.message.split('\n')[0] ?? '']));
   const parentsOf = new Map((graph?.nodes ?? []).map((n) => [n.sha, n.parents]));
+  /**
+   * listBranches 给的是短 SHA，而分支图的 nodes / parentsOf 用完整 SHA 做键。
+   * 不先还原，historyOf 沿父链一步都走不动，每条分支只会剩 1 条且标题退化成「(无说明)」。
+   * git 的 :short 长度在撞号时会变长，所以先用 7 位精确匹配，再退到前缀匹配。
+   */
+  const graphShas = (graph?.nodes ?? []).map((n) => n.sha);
+  const fullOf = new Map(graphShas.map((s) => [shortSha(s), s]));
+  function resolveFull(tip: string): string {
+    const exact = fullOf.get(tip);
+    if (exact) return exact;
+    return graphShas.find((s) => s.startsWith(tip)) ?? tip;
+  }
 
   // 从某个 tip 沿第一父提交往回走，取最近几条真实提交
   function historyOf(tipSha: string, limit = 5): SimCommit[] {
     const out: SimCommit[] = [];
-    let cur: string | undefined = tipSha;
+    let cur: string | undefined = resolveFull(tipSha);
     while (cur && out.length < limit) {
       out.push({ sha: shortSha(cur), subject: subjectOf.get(cur) || `(无说明) ${shortSha(cur)}` });
       cur = parentsOf.get(cur)?.[0];
@@ -454,48 +518,23 @@ async function loadFromRepo(): Promise<void> {
   loading.value = true;
   try {
     const snap = await readSnapshot(id);
-    shaSeq = 0;
     meta.value = snap.meta;
     base.value = snap.base;
     files.value = snap.files;
     remotes.value = snap.remotes;
     fetchRemote.value = snap.remotes[0]?.name ?? '';
     operation.value = snap.operation;
+    // base 换成了刚读到的真实状态：展开缓存与备份都失效
+    historyLoaded.value = new Set();
+    dropExpandBackup();
     loadBoard();
+    await loadTags(id);
   } catch {
     seedSample();
     ElMessage.warning('读取真实仓库失败，已切到示例数据');
   } finally {
     loading.value = false;
   }
-}
-
-/**
- * 演示版「fetch 之后刷新页面分支数据」。
- *
- * 不调后端：把每个属于该远程的分支在 base 上模拟成「远程多了一条新提交」，
- * 同时让跟踪它的本地分支落后数 +1。因为提交与 ahead 都是 base 重放出来的，
- * 改完 base 页面会自动重算——远程卡片多一条提交、本地卡片的 ↓ 变大。
- * 已经放行的连线（ops）保持不变，会在新的 base 上重新重放。
- */
-function simulateFetch(remote: string): void {
-  const next = new Map(base.value);
-  let touched = 0;
-  for (const m of meta.value) {
-    if (!m.remote || !m.name.startsWith(`${remote}/`)) continue;
-    const st = next.get(m.name);
-    if (!st) continue;
-    next.set(m.name, {
-      commits: [{ sha: simSha(), subject: `远程新提交 ${st.commits.length}` }, ...st.commits],
-      ahead: st.ahead
-    });
-    touched += 1;
-  }
-  if (!touched) {
-    ElMessage.warning(`${remote} 下没有可更新的远程分支`);
-    return;
-  }
-  base.value = next;
 }
 
 /* ---------------- 画布持久化（按仓库分 key，切回来还在） ---------------- */
@@ -539,6 +578,11 @@ function saveBoard(): void {
   try {
     // 只存画布本身：卡片位置与画布上执行过的操作。
     // 工作区的即时操作不进这里（操作流只记画布），队列也不落盘。
+    // 画布空了就删掉这条记录：否则「清空画布」后这个 watcher 会立刻把空壳写回去。
+    if (!nodes.value.length && !ops.value.length) {
+      sessionStorage.removeItem(storeKey());
+      return;
+    }
     sessionStorage.setItem(storeKey(), JSON.stringify({ v: 3, nodes: nodes.value, ops: ops.value }));
   } catch {
     /* sessionStorage 不可用时只留在内存 */
@@ -619,6 +663,8 @@ async function expandCommits(key: string): Promise<void> {
       }));
       if (full.length) {
         const st = base.value.get(key);
+        // 第一次展开前记下原始提交，供清空画布时还原
+        if (st && !expandBackup.has(key)) expandBackup.set(key, cloneState(st));
         const next = new Map(base.value);
         next.set(key, { commits: full, ahead: st?.ahead ?? 0 });
         base.value = next;
@@ -731,7 +777,7 @@ function nextFreeSpot(): { x: number; y: number } {
   return { x: 16 + (nodes.value.length % 3) * stepX, y: 14 + nodes.value.length * 24 };
 }
 
-/** 卡片上加一张：不是 Git 操作，所以不弹确认、不记拦截 */
+/** 卡片上加一张：不是 Git 操作，所以不入队、不进操作流 */
 function addNodeAt(name: string, x: number, y: number): void {
   if (nodeKeys.value.has(name)) return;
   const b = branchOf(name);
@@ -756,6 +802,8 @@ function ensureNode(name: string): void {
 function removeNode(key: string): void {
   pushHistory();
   resetCommitDepth(key);
+  // 这张卡的历史回到首次装载的样子，展开备份对它已无意义
+  expandBackup.delete(key);
   ops.value = ops.value.filter((o) => o.from !== key && o.to !== key);
   if (selected.value === key) selected.value = '';
   // 悬停/待接状态里若指向这张卡也要收掉
@@ -765,13 +813,14 @@ function removeNode(key: string): void {
 
 /** 卡片头部的小标记：它作为目标收到的最近一条**已执行**操作 */
 function receivedLabel(key: string): string {
-  const last = [...ops.value].reverse().find((o) => o.to === key);
-  return last ? `已${last.label}` : '';
+  const last = [...ops.value].reverse().find((o) => (o.direct ? o.opKey === key : o.to === key));
+  if (!last) return '';
+  return last.direct ? '已执行' : `已${last.label}`;
 }
 
 /** 这张卡还有几条排队中的操作（未执行，不影响卡片上的提交） */
 function queuedCountOf(key: string): number {
-  return queue.value.filter((q) => q.to === key || q.from === key).length;
+  return queue.value.filter((q) => (q.direct ? q.opKey === key : q.to === key || q.from === key)).length;
 }
 
 /** 从画布上撤掉一条线：只是把这条操作从序列里去掉，其余全部重放 */
@@ -1157,18 +1206,7 @@ function primaryTool(d: EdgeDraft): string {
   return 'git_merge';
 }
 
-/* ---------------- 拦截与操作记录 ---------------- */
-
-type Intent = {
-  label: string;
-  tool: string;
-  params: Record<string, unknown>;
-  command: string;
-  /** 放行后压进 ops 的一条操作；暂存这类文件操作没有 */
-  op?: Omit<CanvasEdge, 'id' | 'time' | 'tool' | 'command'>;
-  /** 不产生连线的副作用（暂存 / fetch）。可以是异步 */
-  effect?: () => void | Promise<void>;
-};
+/* ---------------- 操作记录 ---------------- */
 
 interface LogRow {
   id: string;
@@ -1181,8 +1219,6 @@ interface LogRow {
   edgeId?: string;
 }
 
-const pending = ref<Intent | null>(null);
-const confirmVisible = ref(false);
 let edgeSeq = 0;
 
 /* ---------------- 画布撤销 / 重做（只在内存，不落盘） ---------------- */
@@ -1195,6 +1231,8 @@ interface CanvasSnap {
   blockedId: string;
   skippedIds: string[];
   solvedIds: string[];
+  /** 卡片显示深度：撤销/重做后展开状态也要忠实 */
+  commitDepth: Record<string, number>;
 }
 
 const HISTORY_LIMIT = 50;
@@ -1217,7 +1255,8 @@ function takeSnap(): CanvasSnap {
     edgeSeq,
     blockedId: blockedId.value,
     skippedIds: [...skippedIds.value],
-    solvedIds: [...solvedIds.value]
+    solvedIds: [...solvedIds.value],
+    commitDepth: { ...commitDepth.value }
   };
 }
 
@@ -1230,6 +1269,13 @@ function applySnap(snap: CanvasSnap): void {
   blockedId.value = snap.blockedId;
   skippedIds.value = [...snap.skippedIds];
   solvedIds.value = [...snap.solvedIds];
+  // 深度可能比当前 base 的条数多（例如撤销「清空画布」时 base 已回到首次装载的短列表），按实际条数夹一次
+  const depth: Record<string, number> = {};
+  for (const [key, d] of Object.entries(snap.commitDepth)) {
+    const total = byName.value.get(key)?.commits.length ?? 0;
+    depth[key] = Math.min(d, Math.max(total, COMMIT_PAGE));
+  }
+  commitDepth.value = depth;
   const keys = new Set(nodes.value.map((n) => n.key));
   if (selected.value && !keys.has(selected.value)) selected.value = '';
   if (link.value && !keys.has(link.value.from)) cancelPin();
@@ -1270,7 +1316,7 @@ function redoCanvas(): void {
 
 function onCanvasKeydown(ev: KeyboardEvent): void {
   if (mode.value !== 'canvas') return;
-  if (confirmVisible.value || askDialog.value.open) return;
+  if (wsConfirmVisible.value || askDialog.value.open) return;
   const target = ev.target;
   if (target instanceof HTMLElement) {
     if (target.closest('input, textarea, select, [contenteditable="true"]')) return;
@@ -1289,10 +1335,8 @@ function onCanvasKeydown(ev: KeyboardEvent): void {
 }
 
 /**
- * 操作流：只记画布上执行过的操作（由 ops 派生，可 × 撤销）。
- * 工作区的即时操作（暂存 / 抓取 / 检出 / 取消确认）不进这里——
- * 它们的审计在状态页的「操作日志」（source: web）。
- * 删线 / 删节点后这几行会自动消失，不需要另外清理。
+ * 操作流：统一由 ops 派生。画布连线可 × 撤销；
+ * 左栏单分支操作（direct）已经真实改过仓库，不能撤销，所以不带 edgeId、没有 ×。
  */
 const logs = computed<LogRow[]>(() =>
   ops.value
@@ -1303,7 +1347,7 @@ const logs = computed<LogRow[]>(() =>
       tool: op.tool ?? toolOfKind(op.kind),
       command: op.command ?? '',
       detail: '已执行',
-      edgeId: op.id
+      edgeId: op.direct ? undefined : op.id
     }))
     // 时间倒序；同一秒内用 id 兜底
     .sort((a, b) => {
@@ -1313,6 +1357,7 @@ const logs = computed<LogRow[]>(() =>
 );
 
 function labelOfOp(op: CanvasEdge): string {
+  if (op.direct) return op.label;
   if (op.kind === 'cherry_pick') return `把 ${op.commit ?? ''} 拣选到 ${op.to}`;
   if (op.kind === 'push') return `把 ${op.from} 推送到 ${op.to}`;
   if (op.kind === 'pull') return `把 ${op.from} 拉取到 ${op.to}`;
@@ -1325,30 +1370,6 @@ function toolOfKind(kind: EdgeKind): string {
   if (kind === 'pull') return 'git_pull';
   return 'git_merge';
 }
-
-const preview = computed<WritePreview | null>(() =>
-  pending.value
-    ? {
-        dryRun: true,
-        command: pending.value.command,
-        args: [],
-        risk: 'write'
-      }
-    : null
-);
-
-/**
- * 确认框的补充说明：这里走的是即时执行（左栏右键 / 文件换区），
- * 真会改仓库，所以不再写「只模拟」。
- */
-const confirmNote = computed(() => {
-  const p = pending.value;
-  if (!p) return '';
-  if (p.tool === 'git_fetch') {
-    return `抓取会真的执行，完成后重读远程分支数据；不动工作区。`;
-  }
-  return `确认后会真的执行「${p.label}」，不是预览。`;
-});
 
 /**
  * 队列构成统计：这批要干什么。队列空时整块隐藏（见模板 v-if）。
@@ -1363,37 +1384,6 @@ function now(): string {
   return new Date().toLocaleTimeString('zh-CN', { hour12: false });
 }
 
-function propose(intent: Intent): void {
-  pending.value = intent;
-  confirmVisible.value = true;
-}
-
-async function onConfirm(): Promise<void> {
-  const intent = pending.value;
-  confirmVisible.value = false;
-  pending.value = null;
-  if (!intent) return;
-  if (intent.op) {
-    pushHistory();
-    ops.value.push({
-      id: `e${++edgeSeq}`,
-      time: now(),
-      tool: intent.tool,
-      command: intent.command,
-      ...intent.op
-    });
-    return;
-  }
-  // 工作区的即时操作（暂存 / fetch）：只落副作用，不进画布操作流
-  await intent.effect?.();
-}
-
-function onCancel(): void {
-  // 取消就什么都不做，也不记录：操作流只记画布上执行过的操作
-  confirmVisible.value = false;
-  pending.value = null;
-}
-
 function clearBoard(): void {
   if (nodes.value.length || ops.value.length || queue.value.length) pushHistory();
   nodes.value = [];
@@ -1403,6 +1393,14 @@ function clearBoard(): void {
   blockedId.value = '';
   skippedIds.value = [];
   resetCommitDepth();
+  // 把「展开更多」换掉的历史还原，并清掉已加载标记：再次拖入与第一次一致
+  if (expandBackup.size) {
+    const next = new Map(base.value);
+    for (const [name, st] of expandBackup) next.set(name, cloneState(st));
+    base.value = next;
+    expandBackup.clear();
+  }
+  historyLoaded.value = new Set();
   if (pendingLink()) cancelPin();
   try {
     sessionStorage.removeItem(storeKey());
@@ -1435,8 +1433,15 @@ function pickCountOf(staged: boolean): number {
   return (staged ? stagedFiles.value : changedFiles.value).filter((f) => isPicked(f.path)).length;
 }
 
-/* ---------------- 框选：在列表空白处按住左键拉矩形 ---------------- */
-
+/**
+ * 框选：在投放区按住**右键**拉矩形，批量勾选。
+ *
+ * 左键留给行本身：单击选中这一条、拖拽搬运文件。这样两种手势不再抢同一个按键，
+ * 也就不用长按计时器去猜意图。
+ *
+ * - 右键拖拽 → 拉框
+ * - 右键单击（没拖动）→ 不改选择，只拦掉浏览器菜单
+ */
 interface MarqueeState {
   staged: boolean;
   /** 起点与当前点（相对投放区） */
@@ -1450,7 +1455,7 @@ interface MarqueeState {
 }
 
 const marquee = ref<MarqueeState | null>(null);
-/** 拉过多少距离才算框选（小于这个值当点击） */
+/** 位移超过这个值才算框选，否则当右键单击 */
 const MARQUEE_MIN = 4;
 
 type ZoneEl = HTMLElement;
@@ -1460,14 +1465,18 @@ function zonePoint(el: ZoneEl, ev: PointerEvent): { x: number; y: number } {
   return { x: ev.clientX - r.left, y: ev.clientY - r.top };
 }
 
-/** 在投放区按下：只有落在空白处才起框选，落在文件行上让拖拽接管 */
+/** 收掉框选：移除监听 */
+function endMarquee(): void {
+  marquee.value = null;
+  window.removeEventListener('pointermove', onZonePointerMove);
+  window.removeEventListener('pointerup', onZonePointerUp);
+}
+
+/** 在投放区按下右键才开始框选；左键交给行自己处理 */
 function onZonePointerDown(ev: PointerEvent, staged: boolean, zoneEl: unknown): void {
-  if (ev.button !== 0) return;
+  if (ev.button !== 2) return;
   const el = zoneEl as ZoneEl | null;
   if (!el) return;
-  const target = ev.target as Element | null;
-  // 行、复选框、按钮上的按下都交给它们自己
-  if (target?.closest('.file-row') || target?.closest('button') || target?.closest('input')) return;
 
   const p = zonePoint(el, ev);
   marquee.value = {
@@ -1480,7 +1489,7 @@ function onZonePointerDown(ev: PointerEvent, staged: boolean, zoneEl: unknown): 
     active: false
   };
   window.addEventListener('pointermove', onZonePointerMove);
-  window.addEventListener('pointerup', onZonePointerUp, { once: true });
+  window.addEventListener('pointerup', onZonePointerUp);
 }
 
 function onZonePointerMove(ev: PointerEvent): void {
@@ -1491,6 +1500,7 @@ function onZonePointerMove(ev: PointerEvent): void {
   const p = zonePoint(el, ev);
   m.x1 = p.x;
   m.y1 = p.y;
+  // 够不够得着才算「拖」；只是右键点一下不算框选
   if (!m.active && Math.hypot(m.x1 - m.x0, m.y1 - m.y0) >= MARQUEE_MIN) m.active = true;
   if (!m.active) return;
   applyMarquee(m, el);
@@ -1519,10 +1529,15 @@ function applyMarquee(m: MarqueeState, el: ZoneEl): void {
 }
 
 function onZonePointerUp(): void {
-  const m = marquee.value;
-  marquee.value = null;
-  window.removeEventListener('pointermove', onZonePointerMove);
-  if (m?.active) ElMessage.success(`框选完成，已选中 ${pickedFiles.value.length} 个`);
+  const wasActive = marquee.value?.active ?? false;
+  endMarquee();
+  if (wasActive) ElMessage.success(`框选完成，已选中 ${pickedFiles.value.length} 个`);
+}
+
+/** 左键单击行：只选这一条 */
+function pickOnly(path: string): void {
+  if (pickedFiles.value.length === 1 && pickedFiles.value[0] === path) return;
+  pickedFiles.value = [path];
 }
 
 /** 投放区元素引用：框选需要按容器坐标换算 */
@@ -1680,11 +1695,16 @@ async function refreshAfterRun(): Promise<void> {
     files.value = snap.files;
     remotes.value = snap.remotes;
     operation.value = snap.operation;
+    // base 换成真实仓库的最新状态：展开缓存与备份都失效
+    historyLoaded.value = new Set();
+    dropExpandBackup();
     // 真执行过的操作已经进了仓库的历史，画布上的模拟记录清掉，避免重复叠加
     ops.value = [];
     const names = new Set(snap.meta.map((m) => m.name));
     nodes.value = nodes.value.filter((n) => names.has(n.key));
-    queue.value = queue.value.filter((q) => names.has(q.from) && names.has(q.to));
+    // direct 项（左栏单分支操作）没有 from/to，不能按分支名过滤，否则会被误删
+    queue.value = queue.value.filter((q) => q.direct || (names.has(q.from) && names.has(q.to)));
+    await loadTags(id);
   } catch {
     /* 刷新失败不影响已执行的结果 */
   }
@@ -1858,8 +1878,9 @@ function stepsOfOp(op: CanvasEdge): QueuedStep[] {
   return op.steps?.length ? op.steps : fallbackSteps(op);
 }
 
-/** 一个节点的注释：按 op.kind 写一条，名字直接取 op 上的字段，不解析命令 */
+/** 一个节点的注释：左栏操作用自己的标签，连线按 kind 写 */
 function commentOfOp(op: CanvasEdge): string {
+  if (op.direct) return `# ${op.label}`;
   if (op.kind === 'cherry_pick') return `# 把 ${op.commit ?? ''} 拣选到 ${op.to}`;
   if (op.kind === 'push') return `# 把 ${op.from} 推到 ${op.to}`;
   if (op.kind === 'pull') return `# 从 ${op.from} 拉取到 ${op.to}`;
@@ -1913,131 +1934,130 @@ function isConflictError(err: { code?: string; message?: string } | undefined): 
   return /conflict|CONFLICT/i.test(err.message ?? '');
 }
 
-/* ---------------- 意图构造（工具名与真实实现一致） ---------------- */
-
-function buildMerge(fromName: string, intoName: string): Intent {
-  return {
-    label: `把 ${fromName} 合并进 ${intoName}`,
-    tool: 'git_merge',
-    params: { branch: fromName, into: intoName },
-    command: `git switch ${intoName} && git merge ${fromName}`,
-    op: { from: fromName, to: intoName, kind: 'merge', label: '合并' }
-  };
-}
-
-function buildCherryPick(p: { sha: string; subject: string; branch: string }, targetName: string): Intent {
-  return {
-    label: `把 ${p.sha}（${p.subject}）拣选到 ${targetName}`,
-    tool: 'git_cherry_pick',
-    params: { commit: p.sha, into: targetName },
-    command: `git switch ${targetName} && git cherry-pick ${p.sha}`,
-    op: { from: p.branch, to: targetName, kind: 'cherry_pick', label: '拣选', commit: p.sha }
-  };
-}
-
-function buildPull(remoteName: string, localName: string): Intent {
-  const remote = remoteName.split('/')[0] ?? 'origin';
-  const branch = remoteName.split('/').slice(1).join('/');
-  return {
-    label: `把 ${remoteName} 拉取并合并到 ${localName}`,
-    tool: 'git_pull',
-    params: { remote, branch, into: localName },
-    command: `git switch ${localName} && git pull ${remote} ${branch}`,
-    op: { from: remoteName, to: localName, kind: 'pull', label: '拉取' }
-  };
-}
-
-function buildPush(localName: string, remoteName: string): Intent {
-  const remote = remoteName.split('/')[0] ?? 'origin';
-  const remoteBranch = remoteName.split('/').slice(1).join('/');
-  return {
-    label: `把 ${localName} 推送到 ${remoteName}`,
-    tool: 'git_push',
-    params: { remote, branch: localName, to: remoteBranch },
-    command: `git push ${remote} ${localName}:${remoteBranch}`,
-    op: { from: localName, to: remoteName, kind: 'push', label: '推送' }
-  };
-}
+/* ---------------- 左栏右键 / 工具条：入操作流 ---------------- */
 
 /**
- * 抓取是一元操作：更新整个 `<remote>/*` 的远程跟踪引用，没有「另一端」。
- * 所以它不进画布，只做工具条按钮。
- *
- * 演示版：不调后端，但会像真的 fetch 一样更新页面上的分支数据
- * （远程分支多一条新提交、跟踪它的本地分支落后数变化），
- * 已放行的连线保持不变并在新数据上重新重放。
+ * 左栏的单分支操作也进同一个操作流排队，点「执行全部」统一执行。
+ * 它们不画连线（`direct: true`），也不参与提交重放。
  */
-function buildFetch(remote: string): Intent {
-  return {
-    label: `抓取 ${remote}，更新远程跟踪引用`,
-    tool: 'git_fetch',
-    params: { remote },
-    command: `git fetch --prune --no-tags ${remote}`,
-    effect: () => simulateFetch(remote)
-  };
+function enqueueDirect(
+  label: string,
+  steps: QueuedStep[],
+  extra: Partial<CanvasEdge> = {}
+): void {
+  if (!steps.length) return;
+  // 同一条命令不重复排
+  if (queue.value.some((q) => q.direct && q.label === label)) {
+    ElMessage.info(`「${label}」已经在操作流里了`);
+    return;
+  }
+  pushHistory();
+  queue.value.push({
+    id: `q${++edgeSeq}`,
+    from: '',
+    to: '',
+    kind: 'merge',
+    label,
+    steps,
+    tool: steps[steps.length - 1]!.tool,
+    command: steps[steps.length - 1]!.command,
+    direct: true,
+    ...extra
+  });
+  blockedId.value = '';
+  skippedIds.value = [];
+  const count = steps.length > 1 ? `（${steps.length} 步）` : '';
+  ElMessage.success(`「${label}」已加入操作流${count}，点「执行全部」才会生效`);
 }
 
-/** 暂存 / 取消暂存：paths 可能是一批（勾选多行后整批拖） */
-function buildStage(paths: string[], toStaged: boolean): Intent {
-  const many = paths.length > 1;
-  const first = paths[0] ?? '';
-  return {
-    label: many
-      ? `把 ${paths.length} 个文件${toStaged ? '加入暂存区' : '移出暂存区'}`
-      : toStaged
-        ? `把 ${first} 加入暂存区`
-        : `把 ${first} 移出暂存区`,
-    tool: toStaged ? 'git_add' : 'git_unstage',
-    params: { paths },
-    command: toStaged ? `git add -- ${paths.join(' ')}` : `git reset HEAD -- ${paths.join(' ')}`,
-    effect: () => {
-      for (const p of paths) {
-        const f = files.value.find((x) => x.path === p);
-        if (f) f.staged = toStaged;
-      }
-      pickedFiles.value = pickedFiles.value.filter((p) => !paths.includes(p));
-    }
-  };
+/** 检出 */
+function checkoutBranch(name: string): void {
+  enqueueDirect(
+    `检出 ${name}`,
+    [{ tool: 'git_checkout', params: { branch: name }, command: `git switch ${name}` }],
+    { opKey: name }
+  );
 }
 
-/* ---------------- 右栏「工作区」：提交 / Stash ---------------- */
-
-function buildCommit(message: string): Intent {
-  return {
-    label: `提交：${message.split('\n')[0]}`,
-    tool: 'git_commit',
-    params: { message },
-    command: `git commit -m "${message.split('\n')[0]}"`,
-    effect: () => {
-      // 演示：把暂存区的文件收成一条提交，清空暂存
-      const staged = files.value.filter((f) => f.staged);
-      if (!staged.length) return;
-      // 提交永远提到仓库真实检出的分支，与画布上点选了哪张卡无关
-      const target = headBranch.value;
-      if (!target) return;
-      const st = base.value.get(target.name);
-      if (!st) return;
-      base.value.set(target.name, {
-        commits: [{ sha: simSha(), subject: message.split('\n')[0] ?? message }, ...st.commits],
-        ahead: st.ahead + 1
-      });
-      files.value = files.value.filter((f) => !f.staged);
-      commitMessage.value = '';
-    }
-  };
+/** 合并到当前分支：git_merge 恒作用于 HEAD */
+function mergeIntoHead(fromName: string): void {
+  enqueueDirect(
+    `把 ${fromName} 合并进当前分支`,
+    [{ tool: 'git_merge', params: { branch: fromName }, command: `git merge ${fromName}` }],
+    // 标记来源分支：合并进的是当前分支，来源卡片上标「待执行」更有意义
+    { opKey: fromName }
+  );
 }
 
-function buildStash(message: string, includeUntracked: boolean): Intent {
-  return {
-    label: message ? `Stash：${message}` : 'Stash 全部更改',
-    tool: 'git_stash',
-    params: { message, includeUntracked },
-    command: `git stash push${includeUntracked ? ' -u' : ''}${message ? ` -m "${message}"` : ''}`,
-    effect: () => {
-      // 演示：工作区清空
-      files.value = [];
-    }
-  };
+/** 推送：git_push 不改 HEAD */
+function pushBranch(localName: string, remoteName: string): void {
+  const remote = remoteName.split('/')[0] ?? 'origin';
+  enqueueDirect(
+    `把 ${localName} 推到 ${remoteName}`,
+    [{ tool: 'git_push', params: { remote, branch: localName }, command: `git push ${remote} ${localName}` }],
+    { opKey: localName }
+  );
+}
+
+/** 拉取：目标不是 HEAD 时先检出，合成「检出 + 拉取」两步 */
+function pullInto(localName: string, remoteName: string): void {
+  const remote = remoteName.split('/')[0] ?? 'origin';
+  const remoteBranch = remoteName.split('/').slice(1).join('/');
+  const steps: QueuedStep[] = [];
+  if (headName.value !== localName) {
+    steps.push({ tool: 'git_checkout', params: { branch: localName }, command: `git switch ${localName}` });
+  }
+  steps.push({ tool: 'git_pull', params: { remote, branch: remoteBranch }, command: `git pull ${remote} ${remoteBranch}` });
+  enqueueDirect(`把 ${remoteName} 拉取到 ${localName}`, steps, { opKey: localName });
+}
+
+/** 抓取：全仓级，不对应某一条分支，所以只进操作流、不标卡片 */
+function doFetch(remote: string): void {
+  enqueueDirect(`抓取 ${remote}`, [
+    { tool: 'git_fetch', params: { remote }, command: `git fetch --prune --no-tags ${remote}` }
+  ]);
+}
+
+/* ---------------- 右栏「工作区」：真实执行 ---------------- */
+
+/**
+ * 工作区执行完只刷新工作区数据，不动画布：
+ * 提交会改 HEAD 的提交与 ahead，base 必须跟着变；
+ * 卡片与队列属于画布那套状态，不能被工作区操作清掉。
+ */
+async function refreshWorkspace(): Promise<void> {
+  const id = repos.currentId;
+  if (id === null) return;
+  try {
+    const snap = await readSnapshot(id);
+    meta.value = snap.meta;
+    base.value = snap.base;
+    files.value = snap.files;
+    remotes.value = snap.remotes;
+    operation.value = snap.operation;
+    // base 换成真实仓库的最新状态：展开缓存与备份都失效
+    historyLoaded.value = new Set();
+    dropExpandBackup();
+  } catch {
+    /* 刷新失败不影响已执行的结果 */
+  }
+}
+
+/** 确认后真执行，成功后重读工作区 */
+async function onWorkspaceConfirmed(backupBranch?: boolean): Promise<void> {
+  const tool = wsPending.value?.tool;
+  const res = await wsExecuteConfirmed(backupBranch);
+  if (!res?.success) return;
+  // 暂存 / 取消暂存后，勾选里已经没有意义，清掉避免下一次整批拖带旧路径
+  if (tool === 'git_add' || tool === 'git_unstage') pickedFiles.value = [];
+  if (tool === 'git_commit') commitMessage.value = '';
+  await refreshWorkspace();
+}
+
+/** 文件换区：整批走 git_add / git_unstage */
+function moveFiles(paths: string[], toStaged: boolean): void {
+  if (!paths.length) return;
+  void wsPreviewAndConfirm(toStaged ? 'git_add' : 'git_unstage', { paths });
 }
 
 function doCommit(): void {
@@ -2050,7 +2070,7 @@ function doCommit(): void {
     ElMessage.warning('暂存区是空的；先把文件拖到「暂存」');
     return;
   }
-  propose(buildCommit(msg));
+  void wsPreviewAndConfirm('git_commit', { message: msg });
 }
 
 function doStash(): void {
@@ -2058,78 +2078,43 @@ function doStash(): void {
     ElMessage.warning('工作区没有更改');
     return;
   }
-  propose(buildStash('', true));
+  void wsPreviewAndConfirm('git_stash', { includeUntracked: true });
 }
 
-/* ---------------- 分支级操作的意图（只给左栏右键用） ---------------- */
+/* ---------------- 分支级操作：入操作流（左栏右键） ---------------- */
 
-function buildCheckout(name: string): Intent {
-  return {
-    label: `检出 ${name}`,
-    tool: 'git_checkout',
-    params: { branch: name },
-    command: `git switch ${name}`,
-    effect: () => {
-      // 检出改的是仓库真实 HEAD，顶部「当前分支」跟着变
-      meta.value = meta.value.map((m) => ({ ...m, isCurrent: m.name === name }));
-      selected.value = name;
-    }
-  };
+/** 新建分支：起点可选，缺省 HEAD */
+function createBranch(name: string, startPoint?: string): void {
+  const cmd = startPoint ? `git switch -c ${name} ${startPoint}` : `git switch -c ${name}`;
+  const params: Record<string, unknown> = { name };
+  if (startPoint) params.startPoint = startPoint;
+  enqueueDirect(`新建分支 ${name}${startPoint ? `（从 ${startPoint}）` : ''}`, [
+    { tool: 'git_branch_create', params, command: cmd }
+  ]);
 }
 
-function buildBranchCreate(name: string, startPoint?: string): Intent {
-  return {
-    label: `新建分支 ${name}${startPoint ? `（从 ${startPoint}）` : ''}`,
-    tool: 'git_branch_create',
-    params: { name, startPoint },
-    command: `git switch -c ${name}${startPoint ? ` ${startPoint}` : ''}`,
-    effect: () => {
-      // 演示：复制起点分支的提交，新卡进场；新建分支同时检出，所以它成为当前分支
-      const src = branchOf(startPoint ?? selected.value);
-      meta.value = [
-        ...meta.value.map((m) => ({ ...m, isCurrent: false })),
-        { name, remote: false, tracking: undefined, isCurrent: true }
-      ];
-      base.value.set(name, {
-        commits: src ? src.commits.map((c) => ({ ...c })) : [],
-        ahead: 0
-      });
-      selected.value = name;
-      ensureNode(name);
-    }
-  };
-}
-
-function buildBranchDelete(name: string, force: boolean): Intent {
-  return {
-    label: `${force ? '强制删除' : '删除'}分支 ${name}`,
-    tool: force ? 'git_branch_delete_force' : 'git_branch_delete',
-    params: { name },
-    command: `git branch ${force ? '-D' : '-d'} ${name}`,
-    effect: () => {
-      // 演示：删掉的若是当前分支，HEAD 落到剩下的第一条本地分支
-      const wasCurrent = meta.value.find((m) => m.name === name)?.isCurrent ?? false;
-      meta.value = meta.value.filter((m) => m.name !== name);
-      if (wasCurrent) {
-        const fallback = meta.value.find((m) => !m.remote)?.name;
-        meta.value = meta.value.map((m) => ({ ...m, isCurrent: m.name === fallback }));
+/** 删除 / 强制删除分支 */
+function deleteBranch(name: string, force: boolean): void {
+  enqueueDirect(
+    `${force ? '强制删除' : '删除'}分支 ${name}`,
+    [
+      {
+        tool: force ? 'git_branch_delete_force' : 'git_branch_delete',
+        params: { name },
+        command: `git branch ${force ? '-D' : '-d'} ${name}`
       }
-      base.value.delete(name);
-      removeNode(name);
-    }
-  };
+    ],
+    { opKey: name }
+  );
 }
 
-function buildTagCreate(name: string, branch: string): Intent {
-  return {
-    label: `在 ${branch} 上打标签 ${name}`,
-    tool: 'git_tag_create',
-    params: { name },
-    command: `git tag ${name}`,
-    effect: () => {
-      tags.value = [...tags.value, { name, branch }];
-    }
-  };
+/** 打标签：commit 指向被右键的那条分支，不是恒打 HEAD */
+function createTag(name: string, branch: string): void {
+  enqueueDirect(
+    `在 ${branch} 上打标签 ${name}`,
+    [{ tool: 'git_tag_create', params: { name, commit: branch }, command: `git tag ${name} ${branch}` }],
+    { opKey: branch }
+  );
 }
 
 function confirmAsk(): void {
@@ -2140,13 +2125,18 @@ function confirmAsk(): void {
     return;
   }
   askDialog.value = { ...d, open: false };
-  if (d.kind === 'tag') propose(buildTagCreate(v, d.branch));
-  else propose(buildBranchCreate(v, d.branch));
+  if (d.kind === 'tag') createTag(v, d.branch);
+  else createBranch(v, d.branch);
 }
 
-/** 卡片上属于这条分支的标签 */
+/**
+ * 卡片上属于这条分支的标签。
+ * tag 的 commit 是完整 sha，卡片里是 7 位短 sha，用前缀匹配。
+ */
 function tagsOf(key: string): string[] {
-  return tags.value.filter((t) => t.branch === key).map((t) => t.name);
+  const commits = branchOf(key)?.commits ?? [];
+  if (!commits.length) return [];
+  return tags.value.filter((t) => commits.some((c) => t.commit.startsWith(c.sha))).map((t) => t.name);
 }
 
 /* ---------------- 冲突收尾横幅 ---------------- */
@@ -2172,28 +2162,17 @@ function continueTool(): string {
 
 function doAbort(): void {
   const tool = abortTool();
-  propose({
-    label: '中止当前操作',
-    tool,
-    params: {},
-    command: tool.replace('git_', 'git ').replace(/_/g, ' ').replace(' abort', ' --abort'),
-    effect: () => {
-      operation.value = 'none';
-    }
-  });
+  enqueueDirect('中止当前操作', [
+    { tool, params: {}, command: tool.replace('git_', 'git ').replace(/_/g, ' ').replace(' abort', ' --abort') }
+  ]);
 }
 
 function doContinue(): void {
+  // 工作区冲突的收尾由网页三栏选边完成，这里不带 files
   const tool = continueTool();
-  propose({
-    label: '完成收尾并继续',
-    tool,
-    params: {},
-    command: tool.replace('git_', 'git ').replace(/_/g, ' ').replace(' continue', ' --continue'),
-    effect: () => {
-      operation.value = 'none';
-    }
-  });
+  enqueueDirect('完成冲突收尾并继续', [
+    { tool, params: {}, command: tool.replace('git_', 'git ').replace(/_/g, ' ').replace(' continue', ' --continue') }
+  ]);
 }
 
 /** 左栏分支的右键菜单 */
@@ -2206,7 +2185,7 @@ function openCatMenu(ev: MouseEvent, name: string): void {
   const b = branchOf(name);
   if (!b) return;
   const items = b.remote ? 4 : b.tracking ? 7 : 6;
-  const w = 168;
+  const w = 200;
   const h = items * 30 + 8;
   let x = ev.clientX;
   let y = ev.clientY;
@@ -2233,11 +2212,23 @@ function onCatMenu(cmd: string): void {
   if (!b) return;
 
   if (cmd === 'checkout') {
-    propose(buildCheckout(b.name));
+    checkoutBranch(b.name);
     return;
   }
   if (cmd === 'checkout-as') {
-    propose(buildCheckout(b.name));
+    // 远程分支检成本地同名分支：git_checkout 带 newBranch 就会建并跟踪
+    const local = b.name.split('/').slice(1).join('/') || b.name;
+    enqueueDirect(
+      `把 ${b.name} 检出为本地分支 ${local}`,
+      [
+        {
+          tool: 'git_checkout',
+          params: { branch: b.name, newBranch: local },
+          command: `git switch -c ${local} ${b.name}`
+        }
+      ],
+      { opKey: b.name }
+    );
     return;
   }
   if (cmd === 'merge') {
@@ -2248,7 +2239,7 @@ function onCatMenu(cmd: string): void {
     }
     ensureNode(b.name);
     ensureNode(head.name);
-    propose(buildMerge(b.name, head.name));
+    mergeIntoHead(b.name);
     return;
   }
   if (cmd === 'push') {
@@ -2259,7 +2250,7 @@ function onCatMenu(cmd: string): void {
     }
     ensureNode(b.name);
     ensureNode(tracking);
-    propose(buildPush(b.name, tracking));
+    pushBranch(b.name, tracking);
     return;
   }
   if (cmd === 'pull') {
@@ -2270,12 +2261,12 @@ function onCatMenu(cmd: string): void {
     }
     ensureNode(b.name);
     ensureNode(tracking);
-    propose(buildPull(tracking, b.name));
+    void pullInto(b.name, tracking);
     return;
   }
   if (cmd === 'fetch') {
     const remote = b.remote ? b.name.split('/')[0] : (b.tracking?.split('/')[0] ?? 'origin');
-    if (remote) propose(buildFetch(remote));
+    if (remote) doFetch(remote);
     return;
   }
   if (cmd === 'tag') {
@@ -2283,11 +2274,11 @@ function onCatMenu(cmd: string): void {
     return;
   }
   if (cmd === 'delete') {
-    propose(buildBranchDelete(b.name, false));
+    deleteBranch(b.name, false);
     return;
   }
   if (cmd === 'delete-force') {
-    propose(buildBranchDelete(b.name, true));
+    deleteBranch(b.name, true);
   }
 }
 
@@ -2317,7 +2308,7 @@ function quickFetch(): void {
         ? fetchRemote.value
         : remotes.value[0]!.name;
   fetchRemote.value = remote;
-  propose(buildFetch(remote));
+  doFetch(remote);
 }
 
 /* ---------------- HTML5 拖拽（候选入场、文件换区） ---------------- */
@@ -2332,6 +2323,7 @@ function onDragStart(ev: DragEvent, payload: Payload): void {
 function onDragEnd(): void {
   dragging.value = null;
   over.value = '';
+  if (marquee.value) endMarquee();
 }
 
 function onDragOver(ev: DragEvent, zone: string, ok: boolean): void {
@@ -2369,7 +2361,7 @@ function onDropZone(ev: DragEvent, toStaged: boolean): void {
   const p = dragging.value;
   dragging.value = null;
   if (!p || p.kind !== 'file' || p.staged === toStaged) return;
-  propose(buildStage(p.paths, toStaged));
+  moveFiles(p.paths, toStaged);
 }
 
 /* ---------------- 连线几何 ---------------- */
@@ -2560,6 +2552,8 @@ onBeforeUnmount(() => {
   window.removeEventListener('keydown', onCanvasKeydown);
   window.removeEventListener('pointermove', onNodeDragMove);
   window.removeEventListener('pointermove', onLinkMove);
+  // 框选监听在切页时也要收掉，否则松手后会残留
+  if (marquee.value) endMarquee();
 });
 </script>
 
@@ -2575,7 +2569,6 @@ onBeforeUnmount(() => {
         <el-button size="small" @click="loadFromRepo">
           <GcIcon name="refresh" :size="12" /><span class="btn-txt">重新读取</span>
         </el-button>
-        <el-button size="small" @click="clearBoard">清空画布</el-button>
       </div>
     </header>
 
@@ -2623,8 +2616,6 @@ onBeforeUnmount(() => {
         <GcIcon name="remote" :size="12" /><span class="btn-txt">Fetch</span>
       </el-button>
       <span v-if="remotes.length === 1" class="remote-tag mono">{{ remotes[0]!.name }}</span>
-      <span class="sep" />
-      <span class="hint-inline">分支级操作在左栏右键里；这里只有全仓的 Fetch</span>
     </div>
 
     <!-- 冲突收尾横幅：工作区卡在 merge / rebase / cherry-pick 时才出现 -->
@@ -2694,6 +2685,7 @@ onBeforeUnmount(() => {
             class="drop-zone ws-zone"
             :class="{ hot: over === 'stage', armed: dragging?.kind === 'file' && !dragging.staged }"
             @pointerdown="onZonePointerDown($event, true, $event.currentTarget)"
+            @contextmenu.prevent
             @dragover="onDragOver($event, 'stage', dragging?.kind === 'file' && !dragging.staged)"
             @dragleave="onDragLeave($event, 'stage')"
             @drop="onDropZone($event, true)"
@@ -2705,6 +2697,7 @@ onBeforeUnmount(() => {
               :class="{ picked: isPicked(f.path) }"
               :data-file-path="f.path"
               draggable="true"
+              @click="pickOnly(f.path)"
               @dragstart="onDragStart($event, { kind: 'file', ...filesToDrag(f.path, true) })"
               @dragend="onDragEnd"
             >
@@ -2712,7 +2705,7 @@ onBeforeUnmount(() => {
               <span class="badge add">{{ f.status }}</span>
               <span class="f-path mono">{{ f.path }}</span>
             </div>
-            <div v-if="!stagedFiles.length" class="drop-hint">拖文件到这里暂存，或在空白处按住左键框选</div>
+            <div v-if="!stagedFiles.length" class="drop-hint">拖文件到这里暂存；右键拖拽可框选</div>
             <div v-if="isMarqueeing(true)" class="marquee" :style="marqueeStyle()" />
           </div>
 
@@ -2730,6 +2723,7 @@ onBeforeUnmount(() => {
             class="drop-zone ws-zone grow"
             :class="{ hot: over === 'unstage', armed: dragging?.kind === 'file' && dragging.staged }"
             @pointerdown="onZonePointerDown($event, false, $event.currentTarget)"
+            @contextmenu.prevent
             @dragover="onDragOver($event, 'unstage', dragging?.kind === 'file' && dragging.staged)"
             @dragleave="onDragLeave($event, 'unstage')"
             @drop="onDropZone($event, false)"
@@ -2741,6 +2735,7 @@ onBeforeUnmount(() => {
               :class="{ picked: isPicked(f.path) }"
               :data-file-path="f.path"
               draggable="true"
+              @click="pickOnly(f.path)"
               @dragstart="onDragStart($event, { kind: 'file', ...filesToDrag(f.path, false) })"
               @dragend="onDragEnd"
             >
@@ -2792,6 +2787,7 @@ onBeforeUnmount(() => {
           <div class="canvas-head">
             <b>操作画布</b>
             <span class="muted">怎么用：① 左栏把分支拖进来 ② 按住卡片右缘的圆点，拖到另一张卡上松手</span>
+            <el-button size="small" class="canvas-clear" @click="clearBoard">清空画布</el-button>
           </div>
 
           <div
@@ -2965,7 +2961,7 @@ onBeforeUnmount(() => {
           <section class="log gc-card">
             <div class="col-head">
               <b>操作流</b>
-              <span class="muted">待执行 {{ queue.length }} 条 · 已执行 {{ ops.length }} 条</span>
+              <span class="muted">待执行 {{ queue.length }} 条 · 已执行 {{ logs.length }} 条</span>
             </div>
 
             <div class="queue-pane">
@@ -2991,7 +2987,7 @@ onBeforeUnmount(() => {
                   <span class="q-body">
                     <span class="q-label">
                       <b>{{ q.label }}</b>
-                      <span class="mono">{{ q.from }} → {{ q.to }}</span>
+                      <span v-if="!q.direct" class="mono">{{ q.from }} → {{ q.to }}</span>
                     </span>
                     <span v-for="(st, si) in q.steps ?? []" :key="si" class="q-cmd mono">
                       {{ si + 1 }}. {{ st.command }}
@@ -3016,15 +3012,35 @@ onBeforeUnmount(() => {
                 </div>
               </div>
               <p v-else class="queue-empty">画布上连一条线就会加到这里。连完一批再点「执行全部」，中途不逐步执行。</p>
-            </div>
 
-            <!-- 冲突停下：人工解决后从这里继续 -->
-            <div v-if="blockedId" class="queue-conflict">
-              <b>第 {{ queue.findIndex((q) => q.id === blockedId) + 1 }} 项冲突，已停下。</b>
-              <span>在编辑器解决后点「继续执行」：会先预演这一步，已合上就跳过，不重复合并。</span>
-              <div class="queue-conflict-actions">
-                <el-button size="small" type="primary" @click="resumeQueue">继续执行</el-button>
-                <el-button size="small" @click="clearQueue">放弃剩余</el-button>
+              <!-- 冲突停下：人工解决后从这里继续 -->
+              <div v-if="blockedId" class="queue-conflict">
+                <b>第 {{ queue.findIndex((q) => q.id === blockedId) + 1 }} 项冲突，已停下。</b>
+                <span>在编辑器解决后点「继续执行」：会先预演这一步，已合上就跳过，不重复合并。</span>
+                <div class="queue-conflict-actions">
+                  <el-button size="small" type="primary" @click="resumeQueue">继续执行</el-button>
+                  <el-button size="small" @click="clearQueue">放弃剩余</el-button>
+                </div>
+              </div>
+
+              <!-- 已执行记录和队列同处一个滚动区，右栏只有一条滚动条 -->
+              <div class="log-list">
+                <div v-for="l in logs" :key="l.id" class="log-row">
+                  <span class="l-time mono">{{ l.time }}</span>
+                  <span class="l-body">
+                    <span class="l-label">{{ l.label }}</span>
+                    <span class="l-cmd mono">{{ l.tool }} · {{ l.command }}</span>
+                    <span class="l-detail">{{ l.detail }}</span>
+                  </span>
+                  <button
+                    v-if="l.edgeId"
+                    class="log-x"
+                    title="撤掉这一步，目标卡片的提交一起回退"
+                    @click.stop="removeEdge(l.edgeId)"
+                  >
+                    ×
+                  </button>
+                </div>
               </div>
             </div>
 
@@ -3048,31 +3064,6 @@ onBeforeUnmount(() => {
                 <span class="covered-label">这批</span>
                 <span v-for="c in queueSummary" :key="c.label" class="cov on">{{ c.label }} {{ c.n }}</span>
               </div>
-
-              <div class="log-list">
-                <div v-for="l in logs" :key="l.id" class="log-row">
-                  <span class="l-time mono">{{ l.time }}</span>
-                  <span class="l-body">
-                    <span class="l-label">{{ l.label }}</span>
-                    <span class="l-cmd mono">{{ l.tool }} · {{ l.command }}</span>
-                    <span class="l-detail">{{ l.detail }}</span>
-                  </span>
-                  <button
-                    v-if="l.edgeId"
-                    class="log-x"
-                    title="撤掉这一步，目标卡片的提交一起回退"
-                    @click.stop="removeEdge(l.edgeId)"
-                  >
-                    ×
-                  </button>
-                </div>
-                <div v-if="!logs.length" class="log-empty">
-                  <template v-if="nodes.length">
-                    还没有执行过任何操作。连线进队列后点「执行全部」，执行过的会出现在这里，可以撤。
-                  </template>
-                  <template v-else> 从左侧拖一张分支卡进场，再从它右缘的圆点拉一条线到另一张卡。 </template>
-                </div>
-              </div>
             </div>
           </section>
         </aside>
@@ -3088,13 +3079,14 @@ onBeforeUnmount(() => {
       <span v-if="mode === 'canvas'" class="note-keys">Ctrl+Z 撤销 · Ctrl+Y 重做</span>
     </footer>
 
+    <!-- 工作区写操作的确认框 -->
     <ConfirmDialog
-      v-model:visible="confirmVisible"
-      :tool="pending?.tool ?? ''"
-      :preview="preview"
-      :note="confirmNote"
-      @confirm="onConfirm"
-      @cancel="onCancel"
+      v-model:visible="wsConfirmVisible"
+      :tool="wsPending?.tool ?? ''"
+      :preview="wsPending?.preview ?? null"
+      :note="'确认后真的执行，完成后重读工作区。'"
+      @confirm="onWorkspaceConfirmed"
+      @cancel="wsCancel"
     />
 
     <!-- 左栏分支右键菜单 -->
@@ -3106,25 +3098,29 @@ onBeforeUnmount(() => {
         @click.stop
       >
         <template v-if="metaOf(catMenuFor)?.isCurrent">
-          <li @click="onCatMenu('pull')">拉取</li>
-          <li @click="onCatMenu('push')">推送</li>
-          <li @click="onCatMenu('fetch')">抓取</li>
+          <li @click="onCatMenu('pull')">拉取<span class="menu-cmd mono">pull</span></li>
+          <li @click="onCatMenu('push')">推送<span class="menu-cmd mono">push</span></li>
+          <li @click="onCatMenu('fetch')">抓取<span class="menu-cmd mono">fetch --prune</span></li>
         </template>
         <template v-else-if="branchOf(catMenuFor)?.remote">
-          <li @click="onCatMenu('checkout-as')">检出为本地分支</li>
-          <li @click="onCatMenu('merge')">合并到当前分支</li>
-          <li @click="onCatMenu('fetch')">抓取</li>
-          <li @click="onCatMenu('pull')">拉取到本地分支</li>
+          <li @click="onCatMenu('checkout-as')">
+            检出为本地分支<span class="menu-cmd mono">switch -c</span>
+          </li>
+          <li @click="onCatMenu('merge')">合并到当前分支<span class="menu-cmd mono">merge</span></li>
+          <li @click="onCatMenu('fetch')">抓取<span class="menu-cmd mono">fetch --prune</span></li>
+          <li @click="onCatMenu('pull')">拉取到本地分支<span class="menu-cmd mono">pull</span></li>
         </template>
         <template v-else>
-          <li @click="onCatMenu('checkout')">检出（设为当前）</li>
-          <li @click="onCatMenu('merge')">合并到当前分支</li>
-          <li @click="onCatMenu('push')">推送</li>
-          <li @click="onCatMenu('pull')">拉取</li>
-          <li @click="onCatMenu('fetch')">抓取</li>
-          <li @click="onCatMenu('tag')">打标签…</li>
-          <li class="danger" @click="onCatMenu('delete')">删除</li>
-          <li class="danger" @click="onCatMenu('delete-force')">强制删除</li>
+          <li @click="onCatMenu('checkout')">检出（设为当前）<span class="menu-cmd mono">switch</span></li>
+          <li @click="onCatMenu('merge')">合并到当前分支<span class="menu-cmd mono">merge</span></li>
+          <li @click="onCatMenu('push')">推送<span class="menu-cmd mono">push</span></li>
+          <li @click="onCatMenu('pull')">拉取<span class="menu-cmd mono">pull</span></li>
+          <li @click="onCatMenu('fetch')">抓取<span class="menu-cmd mono">fetch --prune</span></li>
+          <li @click="onCatMenu('tag')">打标签…<span class="menu-cmd mono">tag</span></li>
+          <li class="danger" @click="onCatMenu('delete')">删除<span class="menu-cmd mono">branch -d</span></li>
+          <li class="danger" @click="onCatMenu('delete-force')">
+            强制删除<span class="menu-cmd mono">branch -D</span>
+          </li>
         </template>
       </ul>
     </Teleport>
@@ -3230,14 +3226,6 @@ onBeforeUnmount(() => {
   height: 18px;
   background: var(--gc-line);
   flex: none;
-}
-.hint-inline {
-  margin-left: auto;
-  font-size: var(--gc-fs-meta);
-  color: var(--gc-text-3);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 .remote-select {
   flex: none;
@@ -3354,6 +3342,11 @@ onBeforeUnmount(() => {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+/* 画布专属操作：清空画布，靠右放 */
+.canvas-clear {
+  margin-left: auto;
+  flex: none;
 }
 .muted {
   color: var(--gc-text-3);
@@ -3606,24 +3599,35 @@ onBeforeUnmount(() => {
   line-height: 15px;
   white-space: nowrap;
 }
-/* 卡片 ⋯ 菜单：挂 body，避免被画布 overflow 裁掉 */
+/* 卡片右键菜单：挂 body，避免被画布 overflow 裁掉 */
 .card-menu {
   position: fixed;
   z-index: 3000;
   margin: 0;
   padding: 4px 0;
   list-style: none;
-  width: 168px;
+  width: 200px;
   background: var(--gc-card);
   border: 1px solid var(--gc-line);
   border-radius: 6px;
   box-shadow: 0 8px 24px rgb(0 0 0 / 0.4);
 }
 .card-menu li {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--gc-s2);
   padding: 6px 12px;
   font-size: var(--gc-fs-meta);
   color: var(--gc-text-2);
   cursor: pointer;
+}
+/* 菜单项右侧的 git 子命令简称 */
+.menu-cmd {
+  flex: none;
+  font-size: var(--gc-fs-micro);
+  color: var(--gc-text-3);
+  white-space: nowrap;
 }
 .card-menu li:hover {
   background: var(--gc-accent-weak);
@@ -3859,27 +3863,30 @@ onBeforeUnmount(() => {
   background: var(--gc-amber-weak);
   color: var(--gc-amber);
 }
-/* 队列占满操作流剩余高度；说明和已执行记录固定在底部 */
+/* 队列、冲突提示、已执行记录共处一个滚动区：右栏只有这一条滚动条 */
 .queue-pane {
   flex: 1;
   min-height: 0;
   overflow: auto;
   display: flex;
   flex-direction: column;
+  gap: var(--gc-gap);
+  /* 给滚动条让位，卡片右边不被压住 */
+  padding-right: var(--gc-s1);
 }
 .queue-list {
   display: flex;
   flex-direction: column;
-  gap: 4px;
-  margin: 6px 0;
+  gap: var(--gc-gap);
+  margin: 0;
 }
 .queue-row {
   display: flex;
   align-items: flex-start;
-  gap: 6px;
-  padding: 5px 6px;
+  gap: var(--gc-s1);
+  padding: var(--gc-s1) var(--gc-s2);
   border: 1px solid var(--gc-line);
-  border-radius: 5px;
+  border-radius: var(--gc-radius);
   background: var(--gc-overlay);
   user-select: none;
   cursor: grab;
@@ -3922,12 +3929,12 @@ onBeforeUnmount(() => {
   min-width: 0;
   display: flex;
   flex-direction: column;
-  gap: 1px;
+  gap: var(--gc-s1);
 }
 .q-label {
   display: flex;
   align-items: baseline;
-  gap: 6px;
+  gap: var(--gc-s1);
   font-size: var(--gc-fs-meta);
   color: var(--gc-text);
   overflow: hidden;
@@ -3938,7 +3945,7 @@ onBeforeUnmount(() => {
   font-weight: 500;
 }
 .q-label .mono {
-  font-family: 'JetBrains Mono', Consolas, monospace;
+  font-family: var(--gc-font-mono);
   font-size: var(--gc-fs-micro);
   color: var(--gc-text-3);
   overflow: hidden;
@@ -3967,7 +3974,7 @@ onBeforeUnmount(() => {
 }
 .q-actions {
   display: flex;
-  gap: 1px;
+  gap: var(--gc-s1);
   flex: none;
 }
 .q-actions button {
@@ -3975,10 +3982,10 @@ onBeforeUnmount(() => {
   background: transparent;
   color: var(--gc-text-3);
   cursor: pointer;
-  font-size: 11px;
+  font-size: var(--gc-fs-meta);
   line-height: 1;
-  padding: 2px 4px;
-  border-radius: 3px;
+  padding: 0 var(--gc-s1);
+  border-radius: var(--gc-r-tag);
 }
 .q-actions button:hover {
   background: var(--gc-line-weak);
@@ -3989,19 +3996,19 @@ onBeforeUnmount(() => {
   color: var(--gc-red);
 }
 .queue-empty {
-  margin: 6px 0;
+  margin: 0;
   font-size: var(--gc-fs-meta);
   color: var(--gc-text-3);
-  line-height: 1.6;
+  line-height: var(--gc-lh-body);
 }
 .queue-conflict {
   display: flex;
   flex-direction: column;
-  gap: 4px;
-  margin: 6px 0;
-  padding: 7px 8px;
+  gap: var(--gc-s1);
+  margin: 0;
+  padding: var(--gc-gap);
   border: 1px solid var(--gc-red);
-  border-radius: 5px;
+  border-radius: var(--gc-radius);
   background: var(--gc-red-weak);
   font-size: var(--gc-fs-meta);
 }
@@ -4010,16 +4017,15 @@ onBeforeUnmount(() => {
 }
 .queue-conflict span {
   color: var(--gc-text-2);
-  line-height: 1.5;
+  line-height: var(--gc-lh-body);
 }
 .queue-conflict-actions {
   display: flex;
-  gap: 6px;
+  gap: var(--gc-gap);
 }
 .queue-actions {
   display: flex;
-  gap: 6px;
-  margin-bottom: 6px;
+  gap: var(--gc-gap);
 }
 /* 工作区模式的两栏 */
 .ws-files {
@@ -4077,7 +4083,7 @@ onBeforeUnmount(() => {
   margin: 0 0 6px;
   font-size: var(--gc-fs-micro);
   color: var(--gc-text-3);
-  line-height: 1.5;
+  line-height: var(--gc-lh-body);
 }
 .panel-empty {
   margin: 0;
@@ -4244,27 +4250,33 @@ onBeforeUnmount(() => {
   min-height: 0;
   display: flex;
   flex-direction: column;
-  padding: 8px;
+  gap: var(--gc-gap);
+  /* 与同行的 .canvas / .catalog / .work 保持同一内边距（--gc-s2 = 8px） */
+  padding: var(--gc-s2);
   border: 1px solid var(--gc-line);
-  border-radius: 6px;
+  border-radius: var(--gc-radius);
   background: var(--gc-card);
 }
+/* 底部操作区：与队列拉开距离，并用一条细分隔线和列表分层 */
 .log-foot {
   flex: none;
   display: flex;
   flex-direction: column;
   min-height: 0;
+  gap: var(--gc-gap);
+  padding-top: var(--gc-gap);
+  border-top: 1px solid var(--gc-line-weak);
 }
 .covered {
   display: flex;
   flex-wrap: wrap;
-  gap: 4px;
-  margin: 6px 0;
+  gap: var(--gc-s1);
+  margin: 0;
 }
 .cov {
   font-size: var(--gc-fs-micro);
-  padding: 1px 6px;
-  border-radius: 3px;
+  padding: 0 var(--gc-s1);
+  border-radius: var(--gc-r-tag);
   color: var(--gc-text-3);
   border: 1px solid var(--gc-line);
 }
@@ -4276,22 +4288,21 @@ onBeforeUnmount(() => {
 .covered-label {
   font-size: var(--gc-fs-micro);
   color: var(--gc-text-3);
-  line-height: 16px;
+  line-height: var(--gc-lh-tag);
 }
+/* 已执行记录：不单独滚动，跟着 .queue-pane 一起滚，避免两条滚动条 */
 .log-list {
   flex: none;
-  max-height: 220px;
-  overflow: auto;
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: var(--gc-s1);
 }
 .log-row {
   display: flex;
   align-items: flex-start;
-  gap: 6px;
-  padding: 4px 5px;
-  border-radius: 4px;
+  gap: var(--gc-s1);
+  padding: var(--gc-s1);
+  border-radius: var(--gc-r-tag);
   background: var(--gc-overlay);
 }
 .l-body {
