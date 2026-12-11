@@ -236,58 +236,59 @@ function isPair(step: { kind: string }): step is PairStep {
               <span class="res ok">成功</span>
               <span class="ms">{{ step.ms }} ms</span>
             </div>
-            <div
-              v-else-if="isPair(step)"
-              class="pair"
-              :class="{ split: step.preview.ok && step.real && !step.real.ok, alone: !step.real }"
-              @click="toggle(step.id)"
-            >
-              <div class="subject">
+            <div v-else-if="isPair(step)" class="step" @click="toggle(step.id)">
+              <div class="pair" :class="{ split: step.preview.ok && step.real && !step.real.ok, alone: !step.real }">
+                <div class="subject">
+                  <code>{{ step.tool }}</code>
+                  <el-tooltip
+                    :content="step.tip"
+                    placement="top"
+                    :show-after="300"
+                    :enterable="false"
+                    :disabled="!step.subject || !overflow[step.id]"
+                    :popper-style="{ maxWidth: '480px', whiteSpace: 'pre-wrap' }"
+                  >
+                    <b @mouseenter="onTipEnter($event, step.id, step.subject, step.tip)">{{ step.subject }}</b>
+                  </el-tooltip>
+                  <span class="time">{{ step.time }}</span>
+                </div>
+                <div class="call">
+                  <span class="tag">预演</span>
+                  <span class="res" :class="step.preview.ok ? 'ok' : 'bad'">{{
+                    step.preview.ok ? '成功' : '失败'
+                  }}</span>
+                  <span class="ms">{{ step.preview.ms }} ms</span>
+                </div>
+                <div v-if="step.real" class="call">
+                  <span class="tag real">真执行</span>
+                  <span class="res" :class="step.real.ok ? 'ok' : 'bad'">{{ step.real.ok ? '成功' : '失败' }}</span>
+                  <span class="ms">{{ step.real.ms }} ms</span>
+                </div>
+                <p v-if="pairNote(step)" class="note">{{ pairNote(step) }}</p>
+              </div>
+              <pre v-if="openId === step.id" class="params log-params">{{ step.preview.params }}</pre>
+              <pre v-if="openId === step.id && step.real" class="params log-params">{{ step.real.params }}</pre>
+            </div>
+            <div v-else class="step" @click="toggle(step.id)">
+              <div class="single" :class="{ bad: !step.ok }">
+                <span class="time">{{ step.time }}</span>
                 <code>{{ step.tool }}</code>
                 <el-tooltip
                   :content="step.tip"
                   placement="top"
                   :show-after="300"
                   :enterable="false"
-                  :disabled="!step.subject || !overflow[step.id]"
+                  :disabled="!step.detail || !overflow[step.id]"
                   :popper-style="{ maxWidth: '480px', whiteSpace: 'pre-wrap' }"
                 >
-                  <b @mouseenter="onTipEnter($event, step.id, step.subject, step.tip)">{{ step.subject }}</b>
+                  <span class="detail" @mouseenter="onTipEnter($event, step.id, step.detail, step.tip)">{{
+                    step.detail
+                  }}</span>
                 </el-tooltip>
-                <span class="time">{{ step.time }}</span>
+                <span class="res" :class="step.ok ? 'ok' : 'bad'">{{ step.ok ? '成功' : '失败' }}</span>
+                <span class="ms">{{ step.ms }} ms</span>
               </div>
-              <div class="call">
-                <span class="tag">预演</span>
-                <span class="res" :class="step.preview.ok ? 'ok' : 'bad'">{{ step.preview.ok ? '成功' : '失败' }}</span>
-                <span class="ms">{{ step.preview.ms }} ms</span>
-              </div>
-              <div v-if="step.real" class="call">
-                <span class="tag real">真执行</span>
-                <span class="res" :class="step.real.ok ? 'ok' : 'bad'">{{ step.real.ok ? '成功' : '失败' }}</span>
-                <span class="ms">{{ step.real.ms }} ms</span>
-              </div>
-              <p v-if="pairNote(step)" class="note">{{ pairNote(step) }}</p>
-              <code v-if="openId === step.id" class="params">{{ step.preview.params }}</code>
-              <code v-if="openId === step.id && step.real" class="params">{{ step.real.params }}</code>
-            </div>
-            <div v-else class="single" :class="{ bad: !step.ok }" @click="toggle(step.id)">
-              <span class="time">{{ step.time }}</span>
-              <code>{{ step.tool }}</code>
-              <el-tooltip
-                :content="step.tip"
-                placement="top"
-                :show-after="300"
-                :enterable="false"
-                :disabled="!step.detail || !overflow[step.id]"
-                :popper-style="{ maxWidth: '480px', whiteSpace: 'pre-wrap' }"
-              >
-                <span class="detail" @mouseenter="onTipEnter($event, step.id, step.detail, step.tip)">{{
-                  step.detail
-                }}</span>
-              </el-tooltip>
-              <span class="res" :class="step.ok ? 'ok' : 'bad'">{{ step.ok ? '成功' : '失败' }}</span>
-              <span class="ms">{{ step.ms }} ms</span>
-              <code v-if="openId === step.id && step.kind === 'single'" class="params">{{ step.params }}</code>
+              <pre v-if="openId === step.id && step.kind === 'single'" class="params log-params">{{ step.params }}</pre>
             </div>
           </template>
         </div>
@@ -452,7 +453,10 @@ function isPair(step: { kind: string }): step is PairStep {
   padding: 2px 8px;
   border-left: 2px solid var(--gc-line);
 }
-.single {
+.step {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
   cursor: pointer;
 }
 .switch {
@@ -471,7 +475,6 @@ function isPair(step: { kind: string }): step is PairStep {
   background: var(--gc-amber-weak);
   border-left: 2px solid var(--gc-amber);
   border-radius: 0 4px 4px 0;
-  cursor: pointer;
 }
 .pair.split,
 .pair.alone {
@@ -542,11 +545,15 @@ em {
   font-size: var(--gc-fs-micro);
 }
 .params {
-  grid-column: 1 / -1;
-  flex-basis: 100%;
-  overflow: hidden;
-  color: var(--gc-text-3);
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  margin: 2px 0 0 10px;
+  padding: 4px 8px;
+  min-width: 0;
+  max-width: 100%;
+  border-left: 2px solid var(--gc-line);
+  border-radius: 0 var(--gc-r-tag) var(--gc-r-tag) 0;
+  background: var(--gc-overlay);
+  font-family: var(--gc-font-mono);
+  line-height: var(--gc-lh-body);
+  white-space: pre-wrap;
 }
 </style>
