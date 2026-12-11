@@ -13,6 +13,7 @@ declare module 'vue' {
   export interface GlobalComponents {
     ActivityHeatmap: typeof import('./components/ActivityHeatmap.vue')['default']
     BranchTreeSelect: typeof import('./components/BranchTreeSelect.vue')['default']
+    CanvasGuide: typeof import('./components/CanvasGuide.vue')['default']
     CloneDialog: typeof import('./components/CloneDialog.vue')['default']
     CommitGraph: typeof import('./components/CommitGraph.vue')['default']
     CommitHistory: typeof import('./components/CommitHistory.vue')['default']

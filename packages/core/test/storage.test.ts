@@ -79,11 +79,37 @@ describe('AuditLogger（SQLite）', () => {
       durationMs: 1,
       dryRun: false
     });
-    const statusRows = logger.list({ tool: 'git_status', limit: 2 });
+    const statusRows = logger.list({ tool: 'git_status', limit: 2, repoPath: dir });
     expect(statusRows).toHaveLength(2);
     const all = logger.list({ limit: 100 });
     expect(all).toHaveLength(6);
     expect(all[0]!.result).toBe('error');
+  });
+
+  it('按仓库过滤时忽略斜杠和大小写', () => {
+    logger.log({
+      timestamp: '2026-08-25T00:00:00.000Z',
+      source: 'web',
+      tool: 'git_status',
+      repoPath: 'D:/Work/Demo',
+      params: {},
+      result: 'success',
+      durationMs: 1,
+      dryRun: false
+    });
+    logger.log({
+      timestamp: '2026-08-25T00:00:01.000Z',
+      source: 'web',
+      tool: 'git_commit',
+      repoPath: 'D:/Work/Other',
+      params: {},
+      result: 'success',
+      durationMs: 1,
+      dryRun: false
+    });
+    const rows = logger.list({ repoPath: 'd:\\work\\demo\\' });
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.tool).toBe('git_status');
   });
 
   it('数据库文件持久化在 dataDir', () => {

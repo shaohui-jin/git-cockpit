@@ -371,10 +371,13 @@ export function listTools(): Promise<{ tools: ToolSummary[] }> {
   return request('GET', '/api/tools');
 }
 
-export function listLogs(opts: { limit?: number; tool?: string } = {}): Promise<{ logs: LogEntry[] }> {
+export function listLogs(
+  opts: { limit?: number; tool?: string; repoPath?: string } = {}
+): Promise<{ logs: LogEntry[] }> {
   const q = new URLSearchParams();
   if (opts.limit) q.set('limit', String(opts.limit));
   if (opts.tool) q.set('tool', opts.tool);
+  if (opts.repoPath) q.set('repoPath', opts.repoPath);
   const qs = q.toString();
   return request('GET', `/api/logs${qs ? `?${qs}` : ''}`);
 }

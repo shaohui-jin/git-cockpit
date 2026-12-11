@@ -32,7 +32,7 @@ const PAGE_META: Record<string, { title: string; sub: string }> = {
   '/settings': { title: '设置', sub: '本机保存，不上传' },
   '/merge': { title: '合并', sub: '预演与矩阵 · 只读合并不碰工作区' },
   '/jobs': { title: '任务', sub: '写操作排队执行，进度实时推送' },
-  '/logs': { title: '操作日志', sub: 'Agent 与本机的每一次工具调用都留痕' }
+  '/logs': { title: '操作日志', sub: '当前仓库 · 预演和真执行放在一起' }
 };
 const pageMeta = computed(() => PAGE_META[route.path] ?? null);
 
@@ -366,6 +366,7 @@ onUnmounted(() => {
   min-width: 0;
   margin-left: var(--gc-gap);
   padding-left: var(--gc-gap);
+  user-select: none;
   border-left: 1px solid var(--gc-line-weak);
 }
 .page-meta .pm-title {

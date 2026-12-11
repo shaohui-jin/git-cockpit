@@ -436,6 +436,7 @@ export interface ApplyResolveResult {
 
 /** 操作日志条目（脱敏后存储） */
 export interface OperationLogEntry {
+  id?: number;
   timestamp: string;
   source: OperationSource;
   tool: string;

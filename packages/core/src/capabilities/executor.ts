@@ -102,6 +102,7 @@ export async function executeCapability(
     host.eventBus.emit('log', { tool: def.name, result, at: new Date().toISOString() });
   };
 
+  let repoPath = '';
   try {
     host.permissions.assertAllowed(def.name);
 
@@ -129,7 +130,6 @@ export async function executeCapability(
     }
 
     let git: GitService | undefined;
-    let repoPath = '';
     if (def.needsRepo !== false) {
       const handle = await host.resolveRepo({
         // Web 路由传入的 ctx.repoId 是权威；MCP 才允许工具参数 repoId 覆盖 session 默认仓库。
@@ -181,7 +181,7 @@ export async function executeCapability(
   } catch (err) {
     const e = extractError(err);
     const isDenied = err instanceof PermissionError;
-    record(isDenied ? 'denied' : 'error', rawArgs, e.message);
+    record(isDenied ? 'denied' : 'error', rawArgs, e.message, repoPath);
     return {
       tool: def.name,
       source: ctx.source,

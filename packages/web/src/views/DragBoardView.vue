@@ -17,6 +17,7 @@ import type { VNode } from 'vue';
 import { ElMessage, ElMessageBox } from 'element-plus';
 import GcIcon from '@/components/GcIcon.vue';
 import ConfirmDialog from '@/components/ConfirmDialog.vue';
+import CanvasGuide from '@/components/CanvasGuide.vue';
 import * as api from '@/api/client';
 import type { RemoteInfo } from '@/api/types';
 import { useReposStore } from '@/stores/repos';
@@ -2642,7 +2643,7 @@ onBeforeUnmount(() => {
     </div>
 
     <div class="main">
-      <aside class="catalog gc-card">
+      <aside class="catalog gc-card" data-guide="catalog">
         <div class="col-head">
           <b>分支</b>
           <span class="muted">{{ catalogCount }}</span>
@@ -2661,7 +2662,6 @@ onBeforeUnmount(() => {
                 head: metaOf(b.name)?.isCurrent
               }"
               :draggable="!nodeKeys.has(b.name)"
-              :title="nodeKeys.has(b.name) ? '已在画布上；点一下高亮它' : '拖到右侧画布；右键有菜单'"
               @dragstart="onDragStart($event, { kind: 'catalog', name: b.name, remote: b.remote })"
               @dragend="onDragEnd"
               @click.stop="onCatClick(b.name)"
@@ -2718,7 +2718,7 @@ onBeforeUnmount(() => {
               <span class="badge add">{{ f.status }}</span>
               <span class="f-path mono">{{ f.path }}</span>
             </div>
-            <div v-if="!stagedFiles.length" class="drop-hint">拖文件到这里暂存；右键拖拽可框选</div>
+            <div v-if="!stagedFiles.length" class="drop-hint">没有暂存的文件</div>
             <div v-if="isMarqueeing(true)" class="marquee" :style="marqueeStyle()" />
           </div>
 
@@ -2799,13 +2799,13 @@ onBeforeUnmount(() => {
         <section class="canvas gc-card">
           <div class="canvas-head">
             <b>操作画布</b>
-            <span class="muted">怎么用：① 左栏把分支拖进来 ② 按住卡片右缘的圆点，拖到另一张卡上松手</span>
             <el-button size="small" class="canvas-clear" @click="clearBoard">清空画布</el-button>
           </div>
 
           <div
             ref="stageEl"
             class="stage"
+            data-guide="stage"
             :class="{
               armed: stageAccepts(dragging),
               hot: over === 'stage',
@@ -2861,7 +2861,6 @@ onBeforeUnmount(() => {
                 v-if="hoverEdgeId === e.id && !link?.armed"
                 class="edge-label edge-del"
                 :style="{ left: e.mx + 'px', top: e.my + 'px' }"
-                title="撤掉这一步，目标卡片的提交与右侧记录一起回退"
                 @pointerenter="onDeleteHover(e.id)"
                 @click.stop="onDeleteClick(e.id)"
               >
@@ -2907,7 +2906,7 @@ onBeforeUnmount(() => {
                   v-for="c in commitsOf(n.key)"
                   :key="c.sha"
                   class="commit-row"
-                  :title="`${c.sha} ${c.subject}（拖到本地卡片 = 拣选；也可以点一下再点目标卡）`"
+                  :title="`${c.sha} ${c.subject}`"
                   @pointerdown.stop="beginLink($event, n.key, c)"
                   @click.stop
                 >
@@ -2945,11 +2944,6 @@ onBeforeUnmount(() => {
               <span
                 class="port"
                 :class="{ live: pendingLink() && link?.from === n.key }"
-                :title="
-                  branchOf(n.key)?.remote
-                    ? '拖到本地卡片 = 拉取（也可以点一下这里，再点目标卡）'
-                    : '拖到本地卡片 = 合并；拖到远程卡片 = 推送（也可以点一下这里，再点目标卡）'
-                "
                 @pointerdown.stop="beginLink($event, n.key)"
                 @click.stop
               />
@@ -2958,10 +2952,6 @@ onBeforeUnmount(() => {
             <div v-if="!nodes.length" class="canvas-empty">
               <GcIcon name="drag" :size="18" />
               <b>从左侧把分支拖进来</b>
-              <span>
-                画布只放你这轮要动的分支。卡片之间的线就是操作：合并、推送、拉取，或者把某次提交拣选过去。 分支级的拉取
-                / 推送在左栏右键里。
-              </span>
             </div>
 
             <div v-if="pendingLink()" class="stage-hint">
@@ -2970,7 +2960,7 @@ onBeforeUnmount(() => {
           </div>
         </section>
 
-        <aside class="side">
+        <aside class="side" data-guide="queue">
           <section class="log gc-card">
             <div class="col-head">
               <b>操作流</b>
@@ -3045,14 +3035,7 @@ onBeforeUnmount(() => {
                     <span class="l-cmd mono">{{ l.tool }} · {{ l.command }}</span>
                     <span class="l-detail">{{ l.detail }}</span>
                   </span>
-                  <button
-                    v-if="l.edgeId"
-                    class="log-x"
-                    title="撤掉这一步，目标卡片的提交一起回退"
-                    @click.stop="removeEdge(l.edgeId)"
-                  >
-                    ×
-                  </button>
+                  <button v-if="l.edgeId" class="log-x" @click.stop="removeEdge(l.edgeId)">×</button>
                 </div>
               </div>
             </div>
@@ -3159,6 +3142,8 @@ onBeforeUnmount(() => {
         <el-button size="small" type="primary" @click="confirmAsk">确定</el-button>
       </template>
     </el-dialog>
+
+    <CanvasGuide v-if="mode === 'canvas'" />
   </div>
 </template>
 
@@ -3353,11 +3338,6 @@ onBeforeUnmount(() => {
   gap: 8px;
   padding-bottom: 6px;
   border-bottom: 1px solid var(--gc-line-weak);
-}
-.canvas-head .muted {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 /* 画布专属操作：清空画布，靠右放 */
 .canvas-clear {
@@ -3828,10 +3808,6 @@ onBeforeUnmount(() => {
 .canvas-empty b {
   color: var(--gc-text-2);
   font-size: var(--gc-fs-body);
-}
-.canvas-empty span {
-  max-width: 320px;
-  line-height: 1.65;
 }
 
 /* 右栏 */

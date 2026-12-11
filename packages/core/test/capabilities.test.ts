@@ -100,6 +100,26 @@ describe('executeCapability', () => {
     expect(() => host.permissions.assertAllowed('git_ping')).toThrow(PermissionError);
   });
 
+  it('失败时仍记下已解析的仓库', async () => {
+    const seen: Array<{ result: string; repoPath: string }> = [];
+    const host = fakeHost({
+      auditLogger: { log: (entry) => seen.push({ result: entry.result, repoPath: entry.repoPath }) },
+      resolveRepo: async () => ({ git: {} as GitService, repoPath: '/opened' })
+    });
+    const cap: Capability = {
+      name: 'git_need_repo',
+      description: 'need',
+      risk: 'readonly',
+      schema: z.object({}),
+      handler: async () => {
+        throw new Error('boom');
+      }
+    };
+    const exec = await executeCapability(cap, {}, { source: 'web', host, repoId: 7 });
+    expect(exec.success).toBe(false);
+    expect(seen).toEqual([{ result: 'error', repoPath: '/opened' }]);
+  });
+
   it('needsRepo 时走 host.resolveRepo', async () => {
     let seen: unknown;
     const host = fakeHost({

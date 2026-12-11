@@ -55,9 +55,9 @@ export class AuditLogger {
       );
   }
 
-  /** 分页查询操作日志（最新的在前） */
+  /** 分页查询操作日志（最新的在前）。repoPath 按路径比较，斜杠和大小写不影响 */
   list(
-    options: { limit?: number; offset?: number; tool?: string; source?: OperationSource } = {}
+    options: { limit?: number; offset?: number; tool?: string; source?: OperationSource; repoPath?: string } = {}
   ): OperationLogEntry[] {
     const where: string[] = [];
     const params: (string | number)[] = [];
@@ -68,6 +68,11 @@ export class AuditLogger {
     if (options.source) {
       where.push('source = ?');
       params.push(options.source);
+    }
+    const repoKey = normalizeRepoPath(options.repoPath ?? '');
+    if (repoKey) {
+      where.push(`lower(rtrim(replace(ifnull(repo_path, ''), char(92), '/'), '/')) = ?`);
+      params.push(repoKey);
     }
     const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
     const limit = Math.min(Math.max(options.limit ?? 100, 1), 500);
@@ -89,6 +94,7 @@ export class AuditLogger {
       params = {};
     }
     return {
+      id: Number(r.id),
       timestamp: String(r.timestamp),
       source: r.source as OperationSource,
       tool: String(r.tool),
@@ -100,4 +106,9 @@ export class AuditLogger {
       dryRun: Boolean(r.dry_run)
     };
   }
+}
+
+/** 仓库路径比较键：统一斜杠、去掉末尾斜杠、忽略大小写 */
+function normalizeRepoPath(p: string): string {
+  return p.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
 }

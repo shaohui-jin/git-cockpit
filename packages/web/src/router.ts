@@ -23,6 +23,7 @@ export const router = createRouter({
     { path: '/merge', name: 'merge', component: () => import('@/views/MergeView.vue'), meta: { title: '合并' } },
     { path: '/matrix', redirect: { path: '/merge', query: { mode: 'matrix' } } },
     { path: '/logs', name: 'logs', component: () => import('@/views/LogsView.vue'), meta: { title: '操作日志' } },
+    { path: '/logs-demo', redirect: '/logs' },
     {
       path: '/settings',
       name: 'settings',

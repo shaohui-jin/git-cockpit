@@ -690,7 +690,8 @@ export async function createWebServer(
         limit: q.limit ? Number(q.limit) : undefined,
         offset: q.offset ? Number(q.offset) : undefined,
         tool: q.tool,
-        source: (q.source as 'mcp' | 'web' | 'cli' | undefined) ?? undefined
+        source: (q.source as 'mcp' | 'web' | 'cli' | undefined) ?? undefined,
+        repoPath: q.repoPath
       })
     };
   });

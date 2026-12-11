@@ -10,7 +10,7 @@ interface State {
   toolFilter: string;
 }
 
-/** 操作日志（Web / MCP / CLI 全部来源，脱敏展示） */
+/** 当前仓库的操作日志（Web / MCP / CLI，脱敏展示） */
 export const useLogsStore = defineStore('logs', {
   state: (): State => ({
     logs: [],
@@ -20,13 +20,19 @@ export const useLogsStore = defineStore('logs', {
     toolFilter: ''
   }),
   actions: {
-    async load(): Promise<void> {
+    async load(repoPath?: string | null): Promise<void> {
+      if (!repoPath) {
+        this.logs = [];
+        this.error = null;
+        return;
+      }
       this.loading = true;
       this.error = null;
       try {
         const { logs } = await api.listLogs({
           limit: this.limit,
-          tool: this.toolFilter || undefined
+          tool: this.toolFilter || undefined,
+          repoPath
         });
         this.logs = logs;
       } catch (err) {
