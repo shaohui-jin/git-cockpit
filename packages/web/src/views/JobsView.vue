@@ -9,16 +9,18 @@ import { jobLine, kindLabel, notifyJobStarted, statusLabel } from '@/utils/jobNo
 import { repoLeaf } from '@/utils/repoPath';
 import { relTime } from '@/utils/time';
 import { getDesktopBridge } from '@/desktopBridge';
-import type { CloneJobSummary, JobStatus } from '@/api/types';
+import type { CloneJobSummary } from '@/api/types';
 
-type Filter = 'all' | JobStatus;
+const BATCH = 'batch';
+const MACHINE = 'machine';
 
 const jobs = useJobsStore();
 const route = useRoute();
 const router = useRouter();
 
 const activeJobId = ref<string | null>(null);
-const filter = ref<Filter>('all');
+const railId = ref('');
+const ready = ref(false);
 const jobDetailLoading = ref(false);
 const cancellingId = ref<string | null>(null);
 const cloneVisible = ref(false);
@@ -28,30 +30,6 @@ const cloneDest = ref('');
 const cloning = ref(false);
 const logEl = ref<HTMLElement | null>(null);
 const nowTick = ref(Date.now());
-
-const counts = computed(() => ({
-  all: jobs.jobs.length,
-  running: jobs.jobs.filter((j) => j.status === 'running').length,
-  error: jobs.jobs.filter((j) => j.status === 'error').length,
-  ok: jobs.jobs.filter((j) => j.status === 'ok').length
-}));
-
-const visibleJobs = computed(() => {
-  const list = filter.value === 'all' ? jobs.jobs.slice() : jobs.jobs.filter((j) => j.status === filter.value);
-  return list.sort((a, b) => {
-    if (a.status === 'running' && b.status !== 'running') return -1;
-    if (a.status !== 'running' && b.status === 'running') return 1;
-    return a.startedAt < b.startedAt ? 1 : -1;
-  });
-});
-
-/* 分组卡片流：进行中 / 失败 / 成功 */
-const groups = [
-  { key: 'running' as const, label: '进行中', icon: 'activity' },
-  { key: 'error' as const, label: '失败', icon: 'alert' },
-  { key: 'ok' as const, label: '成功', icon: 'check' }
-];
-const groupJobs = (key: JobStatus): CloneJobSummary[] => visibleJobs.value.filter((j) => j.status === key);
 
 const activeJob = computed(() => jobs.jobs.find((j) => j.id === activeJobId.value) ?? null);
 const jobLogText = computed(() => (activeJob.value?.logs ?? []).join('\n').replace(/\r\n/g, '\n').replace(/\r/g, '\n'));
@@ -80,12 +58,84 @@ function kindIcon(kind: string): string {
   if (kind === 'clone') return 'pull';
   if (kind === 'survey') return 'layers';
   if (kind === 'fetch') return 'refresh';
-  if (kind === 'desktop-download') return 'arrow-down';
+  if (kind === 'desktop-download') return 'file';
   return 'commit';
 }
 
-function repoLeafOf(j: CloneJobSummary): string {
-  return j.repoPath ? repoLeaf(j.repoPath) : '本机';
+function pathKey(path: string): string {
+  return path.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+}
+
+/** 工作台一次抓多个仓：payload.repos 是路径列表，没有单一 repoPath */
+function batchPaths(j: CloneJobSummary): string[] {
+  const repos = j.payload?.repos;
+  if (j.kind !== 'fetch' || !Array.isArray(repos)) return [];
+  return repos.filter((item): item is string => typeof item === 'string' && item.trim().length > 0);
+}
+
+function isBatch(j: CloneJobSummary): boolean {
+  return batchPaths(j).length > 0;
+}
+
+function scopeOf(j: CloneJobSummary): string {
+  if (isBatch(j)) return BATCH;
+  if (j.kind === 'desktop-download' || j.kind === 'clone') return MACHINE;
+  const path = (j.repoPath || j.destDir || '').trim();
+  return path ? pathKey(path) : MACHINE;
+}
+
+function placeOf(j: CloneJobSummary): string {
+  const paths = batchPaths(j);
+  if (paths.length) return `${paths.length} 个仓库`;
+  if (j.kind === 'desktop-download') return '本机';
+  const path = (j.repoPath || j.destDir || '').trim();
+  return path ? repoLeaf(path) : '本机';
+}
+
+function sortJobs(list: CloneJobSummary[]): CloneJobSummary[] {
+  return list.slice().sort((a, b) => {
+    if (a.status === 'running' && b.status !== 'running') return -1;
+    if (a.status !== 'running' && b.status === 'running') return 1;
+    return a.startedAt < b.startedAt ? 1 : -1;
+  });
+}
+
+const rail = computed(() => {
+  const items: { id: string; label: string; count: number }[] = [];
+  const batchCount = jobs.jobs.filter(isBatch).length;
+  if (batchCount) items.push({ id: BATCH, label: '批量', count: batchCount });
+
+  const paths = new Map<string, string>();
+  for (const job of jobs.jobs) {
+    if (isBatch(job) || job.kind === 'desktop-download' || job.kind === 'clone') continue;
+    const path = (job.repoPath || job.destDir || '').trim();
+    if (!path) continue;
+    const key = pathKey(path);
+    if (!paths.has(key)) paths.set(key, path);
+  }
+  const latest = (key: string): number => {
+    const times = jobs.jobs.filter((job) => scopeOf(job) === key).map((job) => new Date(job.startedAt).getTime());
+    return Math.max(0, ...times.filter((n) => !Number.isNaN(n)));
+  };
+  const keys = [...paths.entries()].sort((a, b) => latest(b[0]) - latest(a[0]));
+  const leaves = keys.map(([, path]) => repoLeaf(path));
+  for (const [key, path] of keys) {
+    const leaf = repoLeaf(path);
+    const label = leaves.filter((name) => name === leaf).length > 1 ? parentName(path) : leaf;
+    items.push({ id: key, label, count: jobs.jobs.filter((job) => scopeOf(job) === key).length });
+  }
+
+  const machineCount = jobs.jobs.filter((job) => scopeOf(job) === MACHINE).length;
+  if (machineCount) items.push({ id: MACHINE, label: '本机', count: machineCount });
+  return items;
+});
+
+const railJobs = computed(() => sortJobs(jobs.jobs.filter((job) => scopeOf(job) === railId.value)));
+
+function parentName(path: string): string {
+  const parts = path.replace(/\\/g, '/').split('/').filter(Boolean);
+  if (parts.length < 2) return parts[0] || path;
+  return `${parts[parts.length - 2]}/${parts[parts.length - 1]}`;
 }
 
 /** 耗时 mm:ss（运行中实时走秒） */
@@ -99,7 +149,7 @@ function durOf(j: CloneJobSummary): string {
 
 async function openJob(id: string): Promise<void> {
   const row = jobs.jobs.find((j) => j.id === id);
-  if (row && filter.value !== 'all' && row.status !== filter.value) filter.value = 'all';
+  if (row) railId.value = scopeOf(row);
   activeJobId.value = id;
   if (route.query.id !== id) {
     await router.replace({ path: '/jobs', query: { id } });
@@ -114,13 +164,24 @@ async function openJob(id: string): Promise<void> {
   }
 }
 
-function closeDrawer(): void {
+function selectRail(id: string): void {
+  railId.value = id;
+  const list = sortJobs(jobs.jobs.filter((job) => scopeOf(job) === id));
+  if (list.some((job) => job.id === activeJobId.value)) return;
+  const first = list[0];
+  if (first) {
+    void openJob(first.id);
+    return;
+  }
   activeJobId.value = null;
   if (route.query.id) void router.replace({ path: '/jobs' });
 }
 
-function setFilter(next: Filter): void {
-  filter.value = filter.value === next && next !== 'all' ? 'all' : next;
+function pickDefault(): void {
+  const items = rail.value;
+  if (!items.length) return;
+  const current = items.find((item) => item.id === railId.value);
+  selectRail(current?.id ?? items[0]!.id);
 }
 
 async function cancelJob(id: string): Promise<void> {
@@ -193,10 +254,20 @@ function scrollLog(): void {
 
 watch(jobLogText, () => scrollLog());
 
+watch(
+  () => route.query.id,
+  (id) => {
+    if (typeof id === 'string' && id && id !== activeJobId.value) void openJob(id);
+  }
+);
+
 let timer: number | undefined;
 onMounted(() => {
-  void jobs.load();
-  if (route.query.id) void openJob(String(route.query.id));
+  void jobs.load().finally(() => {
+    ready.value = true;
+    if (route.query.id) void openJob(String(route.query.id));
+    else pickDefault();
+  });
   timer = window.setInterval(() => {
     if (jobs.jobs.some((j) => j.status === 'running')) nowTick.value = Date.now();
   }, 1000);
@@ -208,107 +279,94 @@ onUnmounted(() => {
 
 <template>
   <div class="page jobs-page">
-    <div class="chips">
-      <el-radio-group :model-value="filter">
-        <el-radio-button value="all" @click="setFilter('all')">全部 {{ counts.all }}</el-radio-button>
-        <el-radio-button value="running" @click="setFilter('running')">进行中 {{ counts.running }}</el-radio-button>
-        <el-radio-button value="error" @click="setFilter('error')">失败 {{ counts.error }}</el-radio-button>
-        <el-radio-button value="ok" @click="setFilter('ok')">成功 {{ counts.ok }}</el-radio-button>
-      </el-radio-group>
-      <span class="spacer" />
-      <el-button :loading="jobs.loading" @click="jobs.load">刷新</el-button>
+    <div v-if="!ready" class="split" v-loading="true" />
+    <div v-else-if="!jobs.jobs.length" class="empty">
+      <strong>还没有后台任务</strong>
+      <p>克隆、矩阵扫描、抓取远程会排在这里。<router-link to="/dashboard">去工作台克隆一个仓。</router-link></p>
     </div>
 
-    <div class="jobs-scroll">
-      <div v-if="!jobs.loading && visibleJobs.length === 0" class="empty gc-card">
-        <strong>还没有后台任务</strong>
-        <p>克隆、矩阵扫描、抓取远程会排在这里。去工作台克隆一个仓。</p>
-      </div>
-
-      <template v-for="g in groups" :key="g.key">
-        <section v-if="groupJobs(g.key).length" class="job-group">
-          <header class="card-head">
-            <GcIcon :name="g.icon" :size="14" />
-            <h3>{{ g.label }}</h3>
-            <span class="cnt">{{ groupJobs(g.key).length }}</span>
-            <span class="spacer" />
-            <span v-if="g.key === 'running'" class="chip plain">并发上限 2</span>
-          </header>
-          <button
-            v-for="j in groupJobs(g.key)"
-            :key="j.id"
-            type="button"
-            class="job"
-            :class="{ on: j.id === activeJobId }"
-            @click="openJob(j.id)"
-          >
-            <span class="job-top">
-              <span class="job-ico" :class="j.status"><GcIcon :name="kindIcon(j.kind)" :size="14" /></span>
-              <span class="job-main">
-                <span class="job-title" :title="jobLine(j)">{{ jobLine(j) }}</span>
-                <span class="job-sub">{{ kindLabel(j.kind) }} · {{ repoLeafOf(j) }} · {{ relTime(j.startedAt) }}</span>
-              </span>
-              <span v-if="j.kind === 'desktop-download' && jobPercent(j) != null" class="job-prog">
-                <span class="bar" :class="j.status">
-                  <i class="fill" :style="{ width: (jobPercent(j) ?? 0) + '%' }" />
-                  <i v-if="j.status === 'running'" class="scan" />
-                </span>
-                <span class="pct">{{ jobPercent(j) }}%</span>
-              </span>
-              <span class="st" :class="j.status">{{ statusLabel(j.status) }}</span>
-              <span class="job-dur">{{ durOf(j) }}</span>
-            </span>
-            <span v-if="tailOf(j)" class="job-log" :title="tailOf(j)">{{ tailOf(j) }}</span>
-          </button>
-        </section>
-      </template>
-    </div>
-
-    <!-- 日志抽屉：点任务卡右侧滑出，保留原日志面板全部能力 -->
-    <div v-if="activeJob" class="drawer-mask" @click="closeDrawer" />
-    <aside v-if="activeJob" class="log-drawer" v-loading="jobDetailLoading">
-      <header class="drawer-head">
-        <span class="st" :class="activeJob.status">{{ statusLabel(activeJob.status) }}</span>
-        <span class="drawer-title">{{ kindLabel(activeJob.kind) }} · {{ relTime(activeJob.startedAt) }}</span>
+    <div v-else class="split">
+      <aside class="rail">
+        <button
+          v-for="item in rail"
+          :key="item.id"
+          type="button"
+          class="rail-btn"
+          :class="{ on: railId === item.id }"
+          @click="selectRail(item.id)"
+        >
+          <b>{{ item.label }}</b>
+          <span>{{ item.count }}</span>
+        </button>
         <span class="spacer" />
-        <el-button
-          v-if="activeJob.status === 'running'"
-          size="small"
-          :loading="cancellingId === activeJob.id"
-          @click="cancelJob(activeJob.id)"
-          >取消</el-button
+        <el-button size="small" :loading="jobs.loading" @click="jobs.load">刷新</el-button>
+      </aside>
+
+      <section class="list">
+        <button
+          v-for="j in railJobs"
+          :key="j.id"
+          type="button"
+          class="row"
+          :class="[j.status, { on: j.id === activeJobId }]"
+          @click="openJob(j.id)"
         >
-        <el-button
-          v-if="activeJob.status === 'error' && activeJob.kind === 'clone'"
-          size="small"
-          type="primary"
-          plain
-          @click="retryClone(activeJob)"
-          >修改并重试</el-button
-        >
-        <el-button
-          v-if="activeJob.kind === 'desktop-download'"
-          size="small"
-          type="primary"
-          plain
-          :disabled="!installReady(activeJob)"
-          @click="installDownloaded"
-          >安装</el-button
-        >
-        <el-button size="small" text @click="closeDrawer">关闭</el-button>
-      </header>
-      <p class="meta mono">{{ jobLine(activeJob) }}</p>
-      <p v-if="activeJob.error" class="banner-err">{{ activeJob.error }}</p>
-      <div v-if="activeJob.kind === 'desktop-download'" class="dl">
-        <div class="bar" :class="activeJob.status">
-          <i class="fill" :style="{ width: (jobPercent(activeJob) ?? 0) + '%' }" />
-          <i v-if="activeJob.status === 'running'" class="scan" />
+          <span class="face">
+            <GcIcon :name="kindIcon(j.kind)" :size="14" />
+            <span class="face-main">
+              <b :title="jobLine(j)">{{ jobLine(j) }}</b>
+              <span>{{ kindLabel(j.kind) }} · {{ placeOf(j) }} · {{ relTime(j.startedAt) }}</span>
+            </span>
+            <span v-if="jobPercent(j) != null" class="pct">{{ jobPercent(j) }}%</span>
+            <span class="st" :class="j.status">{{ statusLabel(j.status) }}</span>
+            <span class="dur">{{ durOf(j) }}</span>
+          </span>
+          <span v-if="tailOf(j)" class="tail" :title="tailOf(j)">{{ tailOf(j) }}</span>
+        </button>
+        <p v-if="!railJobs.length" class="hint">{{ railId === 'batch' ? '没有批量任务。' : '这里没有任务。' }}</p>
+      </section>
+
+      <aside v-if="activeJob && scopeOf(activeJob) === railId" class="detail" v-loading="jobDetailLoading">
+        <header>
+          <b>{{ kindLabel(activeJob.kind) }}</b>
+          <span class="st" :class="activeJob.status">{{ statusLabel(activeJob.status) }}</span>
+          <span class="spacer" />
+          <el-button
+            v-if="activeJob.status === 'running'"
+            size="small"
+            :loading="cancellingId === activeJob.id"
+            @click="cancelJob(activeJob.id)"
+            >取消</el-button
+          >
+          <el-button
+            v-if="activeJob.status === 'error' && activeJob.kind === 'clone'"
+            size="small"
+            type="primary"
+            plain
+            @click="retryClone(activeJob)"
+            >修改并重试</el-button
+          >
+          <el-button
+            v-if="activeJob.kind === 'desktop-download'"
+            size="small"
+            type="primary"
+            plain
+            :disabled="!installReady(activeJob)"
+            @click="installDownloaded"
+            >安装</el-button
+          >
+        </header>
+        <p class="title">{{ jobLine(activeJob) }}</p>
+        <p v-if="activeJob.error" class="err">{{ activeJob.error }}</p>
+        <div v-if="jobPercent(activeJob) != null" class="bar">
+          <i :style="{ width: (jobPercent(activeJob) ?? 0) + '%' }" />
         </div>
-        <p v-if="activeJob.status === 'running'">正在下载桌面安装包。</p>
-        <p v-else-if="installReady(activeJob)">下载完成。安装会退出并重启应用。</p>
-      </div>
-      <pre ref="logEl" class="log-pre">{{ jobLogText || '（等待输出）' }}</pre>
-    </aside>
+        <pre ref="logEl" class="log">{{ jobLogText || '（等待输出）' }}</pre>
+      </aside>
+      <aside v-else class="detail">
+        <p class="hint">点一条任务看日志。</p>
+      </aside>
+    </div>
 
     <CloneDialog
       v-model:visible="cloneVisible"
@@ -323,338 +381,211 @@ onUnmounted(() => {
 
 <style scoped>
 .jobs-page {
-  min-height: 0;
   display: flex;
   flex-direction: column;
-  gap: var(--gc-pad);
+  min-height: 0;
   overflow: hidden;
 }
-.jobs-scroll {
-  flex: 1;
-  min-height: 0;
-  overflow: auto;
-  display: flex;
-  flex-direction: column;
-  gap: var(--gc-pad);
-}
-.chips {
-  flex: none;
-  display: flex;
-  flex-wrap: wrap;
-  gap: var(--gc-gap);
-  align-items: center;
-}
-.chips .spacer {
-  flex: 1;
-}
 .empty {
-  flex: none;
   display: grid;
+  flex: 1;
   place-content: center;
-  text-align: center;
-  padding: var(--gc-pad);
   gap: var(--gc-gap);
+  padding: var(--gc-pad);
   color: var(--gc-text-3);
+  text-align: center;
 }
 .empty strong {
-  font-size: var(--el-font-size-extra-large);
   color: var(--gc-text);
+  font-size: var(--gc-fs-title);
   font-weight: 600;
 }
-.empty p {
+.empty p,
+.hint,
+.title,
+.err {
   margin: 0;
+}
+.empty p,
+.hint {
+  color: var(--gc-text-3);
   font-size: var(--gc-fs-body);
 }
-
-/* ---- 分组卡片流（对齐设计稿 job-group / job） ---- */
-.job-group {
-  flex: none;
+.empty a {
+  color: var(--gc-accent);
+}
+.split {
+  display: grid;
+  flex: 1;
+  grid-template-columns: 180px minmax(0, 1fr) 360px;
+  gap: 8px;
+  min-height: 0;
+}
+.rail,
+.list,
+.detail {
   display: flex;
   flex-direction: column;
+  min-height: 0;
+  overflow: auto;
   background: var(--gc-card);
   border: 1px solid var(--gc-line);
   border-radius: var(--gc-radius);
-  overflow: hidden;
 }
-.job-group > .card-head {
+.rail {
+  gap: 0;
+  padding: 8px;
+}
+.rail-btn,
+.row {
   display: flex;
-  align-items: center;
-  gap: 6px;
-  min-height: 36px;
-  padding: 0 var(--gc-pad);
-  background: var(--gc-page);
-  border-bottom: 1px solid var(--gc-line);
-}
-.job-group > .card-head h3 {
-  margin: 0;
-  font-size: var(--gc-fs-body);
-  font-weight: 600;
-  color: var(--gc-text);
-}
-.job-group > .card-head .cnt {
-  font-family: 'JetBrains Mono', 'Cascadia Code', Consolas, monospace;
-  font-size: var(--gc-fs-micro);
-  color: var(--gc-text-3);
-  font-variant-numeric: tabular-nums;
-}
-.job-group > .card-head .spacer {
-  flex: 1;
-}
-.job {
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
   width: 100%;
-  padding: 9px var(--gc-pad);
+  gap: 8px;
+  align-items: center;
+  padding: 8px 10px;
   border: 0;
   border-bottom: 1px solid var(--gc-line-weak);
   background: transparent;
   color: inherit;
+  font: inherit;
   text-align: left;
   cursor: pointer;
-  font: inherit;
-  transition: background var(--gc-t-micro) var(--gc-ease);
 }
-.job:last-child {
-  border-bottom: 0;
+.rail-btn {
+  flex: none;
+  border: 0;
+  border-radius: var(--gc-r-tag);
 }
-.job:hover {
-  background: var(--gc-btn-hover);
-}
-.job.on {
+.rail-btn.on,
+.row.on {
   background: var(--gc-accent-weak);
 }
-.job-top {
-  display: flex;
-  align-items: center;
-  gap: var(--gc-gap);
-  min-width: 0;
-}
-.job-ico {
-  flex: none;
-  width: 26px;
-  height: 26px;
-  border-radius: var(--gc-r-tag);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  background: var(--el-fill-color);
-  color: var(--gc-text-3);
-}
-.job-ico.running {
-  background: var(--gc-amber-weak);
-  color: var(--gc-amber);
-}
-.job-ico.ok {
-  background: var(--gc-green-weak);
-  color: var(--gc-green);
-}
-.job-ico.error {
-  background: var(--gc-red-weak);
-  color: var(--gc-red);
-}
-.job-main {
+.rail-btn b {
   flex: 1;
   min-width: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 1px;
-}
-.job-title {
-  font-family: 'JetBrains Mono', 'Cascadia Code', Consolas, monospace;
-  font-size: var(--gc-fs-body);
+  overflow: hidden;
   color: var(--gc-text);
-  line-height: 1.35;
-  overflow: hidden;
+  font-size: var(--gc-fs-body);
+  font-weight: 600;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.job-sub {
-  font-family: 'JetBrains Mono', 'Cascadia Code', Consolas, monospace;
-  font-size: var(--gc-fs-micro);
+.rail-btn span,
+.dur,
+.tail,
+.face-main span {
   color: var(--gc-text-3);
-  line-height: 1.3;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  font-size: var(--gc-fs-meta);
 }
-.job-prog {
-  flex: none;
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  width: 190px;
-}
-.job-prog .bar {
+.spacer {
   flex: 1;
 }
-.job-prog .pct {
-  flex: none;
-  width: 32px;
-  text-align: right;
-  font-family: 'JetBrains Mono', 'Cascadia Code', Consolas, monospace;
-  font-size: var(--gc-fs-micro);
-  color: var(--gc-text-3);
-  font-variant-numeric: tabular-nums;
+.list {
+  gap: 0;
 }
-.job-dur {
-  flex: none;
-  font-family: 'JetBrains Mono', 'Cascadia Code', Consolas, monospace;
-  font-size: var(--gc-fs-micro);
-  color: var(--gc-text-3);
-  font-variant-numeric: tabular-nums;
+.row {
+  flex-direction: column;
+  align-items: stretch;
 }
-.job-log {
-  font-family: 'JetBrains Mono', 'Cascadia Code', Consolas, monospace;
-  font-size: var(--gc-fs-meta);
-  color: var(--gc-text-3);
-  line-height: 1.4;
-  padding-left: 32px;
+.row.running {
+  box-shadow: inset 2px 0 0 var(--gc-amber);
+}
+.row.error {
+  box-shadow: inset 2px 0 0 var(--gc-red);
+}
+.row.ok {
+  box-shadow: inset 2px 0 0 var(--gc-green);
+}
+.face {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  min-width: 0;
+}
+.face-main {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.face-main b,
+.tail,
+.title {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+.face-main b {
+  color: var(--gc-text);
+  font-size: var(--gc-fs-body);
+  font-weight: 600;
+}
+.tail {
+  margin: 0;
 }
 .st {
   flex: none;
-  height: 18px;
-  padding: 0 8px;
-  border-radius: var(--gc-r-tag);
-  font-size: var(--gc-fs-meta);
-  font-weight: 500;
-  display: inline-flex;
-  align-items: center;
+  font-size: var(--gc-fs-micro);
 }
-.st.running {
-  background: var(--gc-amber-weak);
+.st.running,
+.pct {
   color: var(--gc-amber);
 }
 .st.ok {
-  background: var(--gc-green-weak);
   color: var(--gc-green);
 }
 .st.error {
-  background: var(--gc-red-weak);
   color: var(--gc-red);
 }
-
-/* 双段进度条：4px 轨道 + 信号填充 + 扫描段 */
-.bar {
-  position: relative;
-  height: 4px;
-  border-radius: 2px;
-  background: var(--gc-accent-weak);
-  overflow: hidden;
-}
-.bar .fill {
-  position: absolute;
-  inset: 0 auto 0 0;
-  background: var(--gc-signal-bar);
-  box-shadow: var(--gc-glow-bar);
-  transition: width var(--gc-t-open) var(--gc-ease);
-}
-.bar.ok .fill {
-  background: var(--gc-signal-done);
-}
-.bar.error .fill {
-  background: var(--gc-red);
-  box-shadow: 0 0 8px rgba(255, 133, 133, 0.35);
-}
-.bar .scan {
-  position: absolute;
-  top: 0;
-  bottom: 0;
-  left: 0;
-  width: 48px;
-  background: var(--gc-signal-scan);
-  opacity: 0.9;
-  animation: gc-scan-bar 1800ms linear infinite;
-}
-@keyframes gc-scan-bar {
-  from {
-    left: -48px;
-  }
-  to {
-    left: 100%;
-  }
-}
-
-/* ---- 日志抽屉（右侧滑出） ---- */
-.drawer-mask {
-  position: fixed;
-  inset: 44px 0 0;
-  z-index: 24;
-  background: rgba(2, 6, 12, 0.45);
-}
-.log-drawer {
-  position: fixed;
-  top: 44px;
-  right: 0;
-  bottom: 0;
-  z-index: 26;
-  width: min(560px, 92vw);
-  display: flex;
-  flex-direction: column;
-  gap: var(--gc-gap);
-  padding: var(--gc-pad);
-  background: var(--gc-page);
-  border-left: 1px solid var(--gc-line);
-  box-shadow: var(--gc-shadow-menu);
-}
-.drawer-head {
+.pct,
+.dur {
   flex: none;
+  font-variant-numeric: tabular-nums;
+}
+.detail {
+  gap: 8px;
+  padding: 10px;
+}
+.detail header {
   display: flex;
+  flex: none;
+  gap: 8px;
   align-items: center;
-  gap: var(--gc-gap);
-  font-size: var(--gc-fs-body);
-  min-width: 0;
 }
-.drawer-title {
-  color: var(--gc-text-3);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+.detail header b {
+  color: var(--gc-text);
 }
-.drawer-head .spacer {
-  flex: 1;
-}
-.meta {
-  margin: 0;
-  font-size: var(--gc-fs-body);
-  color: var(--gc-text-3);
-  word-break: break-all;
-}
-.banner-err {
-  margin: 0;
-  padding: var(--gc-gap) var(--gc-pad);
-  border-radius: var(--gc-radius);
-  background: var(--gc-red-weak);
+.err {
   color: var(--gc-red);
-  font-size: var(--gc-fs-body);
-  line-height: 1.45;
+  font-size: var(--gc-fs-meta);
 }
-.dl {
+.bar {
   flex: none;
-  display: flex;
-  flex-direction: column;
-  gap: var(--gc-gap);
+  height: 4px;
+  overflow: hidden;
+  background: var(--gc-line);
+  border-radius: 999px;
 }
-.dl p {
-  margin: 0;
-  font-size: var(--gc-fs-body);
-  color: var(--gc-text-3);
+.bar i {
+  display: block;
+  height: 100%;
+  background: var(--gc-accent);
 }
-.log-pre {
-  margin: 0;
+.log {
   flex: 1;
   min-height: 0;
+  margin: 0;
+  padding: 8px;
   overflow: auto;
-  padding: var(--gc-pad);
-  border-radius: var(--gc-radius);
-  background: var(--gc-card);
-  border: 1px solid var(--gc-line);
-  font-size: var(--gc-fs-body);
-  line-height: 1.55;
+  border-radius: var(--gc-r-tag);
+  background: var(--gc-overlay);
+  font-family: var(--gc-font-mono);
+  font-size: var(--gc-fs-meta);
+  line-height: var(--gc-lh-body);
   white-space: pre-wrap;
-  word-break: break-all;
+}
+.hint {
+  padding: 12px;
 }
 </style>
