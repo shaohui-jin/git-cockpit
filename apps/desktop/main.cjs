@@ -19,6 +19,11 @@ const PORT = Number(process.env.GIT_COCKPIT_PORT) || (app.isPackaged ? 3000 : 30
 const DEV_UI_PORT = Number(process.env.GIT_COCKPIT_DEV_UI_PORT) || 5173;
 const HOSTS = Array.from(new Set([process.env.GIT_COCKPIT_HOST || '127.0.0.1', '127.0.0.1', 'localhost']));
 
+function windowIconOption() {
+  const icon = path.join(__dirname, 'build', 'icon.png');
+  return fs.existsSync(icon) ? { icon } : {};
+}
+
 let child = null;
 let spawnedByUs = false;
 let mainWindow = null;
@@ -464,6 +469,7 @@ function openInstallWindow() {
     height: 400,
     title: '安装 Git Cockpit 服务',
     autoHideMenuBar: true,
+    ...windowIconOption(),
     webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true }
   });
   installWindow.webContents.on('did-finish-load', () => {
@@ -756,6 +762,7 @@ function createWindow(origin) {
   mainWindow = new BrowserWindow({
     width: 1280,
     height: 800,
+    ...windowIconOption(),
     webPreferences: {
       contextIsolation: true,
       nodeIntegration: false,
