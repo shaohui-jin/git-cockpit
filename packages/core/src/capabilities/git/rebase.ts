@@ -6,11 +6,15 @@ type Args = Record<string, unknown> & { repoPath?: string; dryRun?: boolean };
 export const rebaseCapabilities: Capability[] = [
   {
     name: 'git_rebase',
-    description: '把当前分支变基到指定分支（重写提交历史，高风险）。产生冲突时停止，Agent 不要选边。',
+    description:
+      '把当前分支变基到指定分支（重写提交历史，高风险）。给 into 时改的是 into 自己，在独立 worktree 里执行。产生冲突时停止，Agent 不要选边。',
     risk: 'dangerous',
     schema: S.GitRebaseSchema,
     handler: async (args: Args, ctx) =>
-      ctx.git.rebase(args.branch as string, { dryRun: args.dryRun as boolean | undefined })
+      ctx.git.rebase(args.branch as string, {
+        dryRun: args.dryRun as boolean | undefined,
+        into: args.into as string | undefined
+      })
   },
   {
     name: 'git_rebase_abort',

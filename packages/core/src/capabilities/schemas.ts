@@ -378,7 +378,13 @@ export type GitBranchDeleteForceArgs = z.infer<typeof GitBranchDeleteForceSchema
 
 export const GitRebaseSchema = z.object({
   ...writeBase,
-  branch: z.string().describe('要变基到的分支/提交')
+  branch: z.string().describe('要变基到的分支/提交'),
+  into: z
+    .string()
+    .optional()
+    .describe(
+      '被变基的分支，缺省为当前分支。注意方向与 merge 相反：改的是 into 自己，branch 只是目标基线。指定非当前分支时在独立 worktree 中执行，主工作区不切换'
+    )
 });
 export type GitRebaseArgs = z.infer<typeof GitRebaseSchema>;
 

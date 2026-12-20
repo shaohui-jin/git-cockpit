@@ -1523,19 +1523,61 @@ export class GitService extends EventEmitter {
   }
 
   /** git rebase（高风险，默认禁用） */
-  async rebase(branchName: string, options: { dryRun?: boolean } = {}): Promise<WritePreview | string> {
+  async rebase(
+    branchName: string,
+    options: { dryRun?: boolean; into?: string } = {}
+  ): Promise<WritePreview | string> {
     this.validateRefName(branchName);
+    const into = options.into?.trim();
     const cmd = ['rebase', branchName];
-    if (options.dryRun) return GitService.preview(cmd, 'high', undefined, `将把当前分支变基到 ${branchName}`);
+
+    if (options.dryRun) {
+      const head = await this.currentBranchName();
+      const elsewhere = Boolean(into) && into !== head;
+      return GitService.preview(
+        cmd,
+        'high',
+        undefined,
+        elsewhere
+          ? `将在独立 worktree 中把 ${into} 变基到 ${branchName}（重写 ${into} 的历史，主工作区不切换）`
+          : `将把当前分支变基到 ${branchName}（重写当前分支历史）`
+      );
+    }
+
+    // 注意方向与 merge / pull / cherry-pick 相反：
+    // 那三个改的是 into（合入目标），rebase 改的是被变基的那条分支，即 into 自己。
     await this.prepareWrite();
     try {
-      const out = await this.run(cmd);
-      this.emit('changed', { repoPath: this.repoPath, command: cmd });
-      return out;
+      return await this.runOnBranch(into ?? '', async (_dir, runGit) => {
+        let out: string;
+        try {
+          out = await runGit(cmd);
+        } catch (e) {
+          const text = e instanceof GitOperationError ? e.message : String(e);
+          if (/conflict|CONFLICT|could not apply/i.test(text)) {
+            throw new GitOperationError(
+              `变基 ${into || '当前分支'} 到 ${branchName} 产生冲突，已回滚（目标分支未改动）`,
+              'REBASE_CONFLICT'
+            );
+          }
+          throw e;
+        }
+        if (/conflict|CONFLICT/.test(out)) {
+          throw new GitOperationError(
+            `变基 ${into || '当前分支'} 到 ${branchName} 产生冲突，已回滚（目标分支未改动）`,
+            'REBASE_CONFLICT'
+          );
+        }
+        return out;
+      });
     } catch (err) {
+      if (err instanceof GitOperationError) throw err;
       const msg = String((err as Error).message ?? '');
       if (/conflict|CONFLICT/.test(msg)) {
-        throw new GitOperationError('变基产生冲突，请解决冲突后继续（git rebase --continue）', 'REBASE_CONFLICT');
+        throw new GitOperationError(
+          `变基 ${into || '当前分支'} 到 ${branchName} 产生冲突，已回滚（目标分支未改动）`,
+          'REBASE_CONFLICT'
+        );
       }
       throw new GitOperationError(this.extractGitMessage(msg), 'GIT_REBASE_FAILED');
     }

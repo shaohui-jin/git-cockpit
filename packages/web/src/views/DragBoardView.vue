@@ -2,24 +2,33 @@
 /**
  * 拖拽页：工作区模式 + 画布模式。
  *
- * 两条路分工不同，不要混：
+ * 三条路分工不同，不要混：
  * - 工作区模式（左栏文件换区、右栏提交/Stash）：针对**当前分支**的即时操作，
  *   点一下就 dry-run → 确认 → 真执行，不排队。
- * - 画布模式：跨分支的**批量**处理，连线先进「操作流」排队，
- *   点「执行全部」时统一出脚本预览再逐条执行，支持排序、撤销、冲突续跑。
- * - 左栏对单个分支的操作（检出/合并/推送/拉取/删除/打标签/Fetch）：即时执行，
- *   一次操作一个确认框，不进操作流。
+ * - 分支级一元操作（左栏右键、顶部「更多」）：检出 / 删除 / 打标签 / 新建分支 /
+ *   推送 / 拉取 / 抓取 / 强制推送 / 硬重置 / 清理，作用域是「一条分支」或「整个仓库」，
+ *   同样**即时执行**，一次一个确认框，不进操作流、不画线。
+ * - 画布模式：只有跨分支的**二元关系**（合并 / 变基 / 推送 / 拉取 / 拣选），
+ *   连线先进「操作流」排队，点「执行全部」时统一出脚本预览再逐条执行。
  *
  * 全部走 `api.runTool`，不再有页内模拟。
  */
-import { computed, h, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { computed, defineAsyncComponent, h, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import type { VNode } from 'vue';
 import { ElMessage, ElMessageBox } from 'element-plus';
 import GcIcon from '@/components/GcIcon.vue';
 import ConfirmDialog from '@/components/ConfirmDialog.vue';
 import CanvasGuide from '@/components/CanvasGuide.vue';
 import * as api from '@/api/client';
-import type { RemoteInfo } from '@/api/types';
+import type {
+  BackupList,
+  CommitInfo,
+  DiffResult,
+  ReflogEntry,
+  RemoteInfo,
+  StashInfo,
+  WorktreeInfo
+} from '@/api/types';
 import { useReposStore } from '@/stores/repos';
 import { useToolAction } from '@/composables/useToolAction';
 
@@ -53,6 +62,8 @@ interface SimBranch {
   commits: SimCommit[];
   /** 本地领先远程的提交数 */
   ahead: number;
+  /** 本地落后远程的提交数（远程分支本身没有这个概念，恒为 0） */
+  behind: number;
   tracking?: string;
 }
 
@@ -60,6 +71,10 @@ interface SimFile {
   path: string;
   staged: boolean;
   status: string;
+  /** 冲突文件：既不在「暂存」也不在「更改」里，单列一区 */
+  conflicted?: boolean;
+  /** 未跟踪文件（`?`），stash / clean 的候选 */
+  untracked?: boolean;
 }
 
 /** 一张卡片上的标签：来自真实 `git_tag_list`，commit 是完整 sha */
@@ -67,7 +82,6 @@ interface SimTag {
   name: string;
   commit: string;
 }
-
 /** 画布上的卡片 */
 interface CanvasNode {
   key: string;
@@ -75,7 +89,7 @@ interface CanvasNode {
   y: number;
 }
 
-type EdgeKind = 'merge' | 'push' | 'pull' | 'cherry_pick';
+type EdgeKind = 'merge' | 'push' | 'pull' | 'cherry_pick' | 'rebase';
 
 /**
  * 队列里的一步。真实工具都作用于「当前分支」，
@@ -102,13 +116,6 @@ interface CanvasEdge {
   tool?: string;
   command?: string;
   time?: string;
-  /**
-   * 左栏单分支操作（检出 / 删除 / 打标签等）：只进操作流排队，
-   * 不画连线，也不参与提交重放。
-   */
-  direct?: boolean;
-  /** direct 操作作用的分支名：卡片据此显示「待执行 / 已执行」标记 */
-  opKey?: string;
 }
 
 interface EdgeDraft {
@@ -125,7 +132,7 @@ type Payload =
   /** 文件换区：paths 支持整批（勾选多行后拖任意一行即为整批） */
   | { kind: 'file'; paths: string[]; staged: boolean };
 
-/** 分支的静态信息：名字、远程、tracking。提交与 ahead 由重放算出来 */
+/** 分支的静态信息：名字、远程、tracking。提交与 ahead / behind 由重放算出来 */
 interface BranchMeta {
   name: string;
   remote: boolean;
@@ -134,10 +141,11 @@ interface BranchMeta {
   isCurrent?: boolean;
 }
 
-/** 基准快照：接口读到的提交。只被 fetch 改写，不被连线操作改写 */
+/** 基准快照：接口读到的提交。只被重读仓库改写，不被连线操作改写 */
 interface BaseState {
   commits: SimCommit[];
   ahead: number;
+  behind: number;
 }
 
 const meta = ref<BranchMeta[]>([]);
@@ -150,7 +158,7 @@ const base = ref<Map<string, BaseState>>(new Map());
 const expandBackup = new Map<string, BaseState>();
 
 function cloneState(st: BaseState): BaseState {
-  return { commits: st.commits.map((c) => ({ ...c })), ahead: st.ahead };
+  return { commits: st.commits.map((c) => ({ ...c })), ahead: st.ahead, behind: st.behind };
 }
 
 /** 别的入口改写了 base：备份已不代表首次装载的样子，作废 */
@@ -217,12 +225,20 @@ const commitMessage = ref('');
 const pickedFiles = ref<string[]>([]);
 /** 标签：来自真实 `git_tag_list` */
 const tags = ref<SimTag[]>([]);
-/** 弹出输入用的小对话框（新建分支 / 打标签） */
-const askDialog = ref<{ open: boolean; kind: 'branch' | 'tag'; branch: string; value: string }>({
+/** 弹出输入用的小对话框（新建分支 / 打标签 / 添加 worktree / 硬重置） */
+const askDialog = ref<{
+  open: boolean;
+  kind: 'branch' | 'tag' | 'worktree' | 'reset';
+  branch: string;
+  value: string;
+  /** 附注标签的消息；worktree 的起点 */
+  extra: string;
+}>({
   open: false,
   kind: 'branch',
   branch: '',
-  value: ''
+  value: '',
+  extra: ''
 });
 
 const stageW = ref(0);
@@ -240,7 +256,7 @@ type WorkMap = Map<string, BaseState>;
 function cloneBase(): WorkMap {
   const out: WorkMap = new Map();
   for (const [name, st] of base.value) {
-    out.set(name, { commits: st.commits.map((c) => ({ ...c })), ahead: st.ahead });
+    out.set(name, { commits: st.commits.map((c) => ({ ...c })), ahead: st.ahead, behind: st.behind });
   }
   return out;
 }
@@ -251,9 +267,6 @@ function workOf(work: WorkMap, name: string): BaseState | undefined {
 
 /** 把一条操作作用到 work 上。和真实工具语义一致，但只改内存 */
 function applyOp(work: WorkMap, op: CanvasEdge): void {
-  // 左栏单分支操作不参与提交重放：它们改的是分支本身（检出/删除/标签），
-  // 不是「把 A 合进 B」这类提交搬运
-  if (op.direct) return;
   const from = workOf(work, op.from);
   const to = workOf(work, op.to);
   if (!from || !to) return;
@@ -270,6 +283,22 @@ function applyOp(work: WorkMap, op: CanvasEdge): void {
     // 推送＝把这个时间点源分支的提交复制到目标
     to.commits = from.commits.map((c) => ({ ...c }));
     from.ahead = 0;
+    from.behind = 0;
+    return;
+  }
+
+  if (op.kind === 'rebase') {
+    // 变基方向与其它四种相反：重写的是 from 自己，to 只是基线。
+    // 页内重放只做到「把 to 的提交接在 from 前面」，真实结果以执行后重读为准。
+    const existing = new Set(to.commits.map((c) => c.sha));
+    const baseline = to.commits.filter((c) => !existing.has(c.sha));
+    const own = from.commits.filter((c) => !existing.has(c.sha));
+    from.commits = [
+      ...own.map((c) => ({ ...c, sha: `${c.sha}` })),
+      ...baseline
+    ];
+    from.ahead += baseline.length;
+    from.behind = 0;
     return;
   }
 
@@ -282,6 +311,7 @@ function applyOp(work: WorkMap, op: CanvasEdge): void {
   };
   to.commits = [merge, ...incoming, ...to.commits];
   to.ahead += incoming.length + 1;
+  to.behind = 0;
 }
 
 /** 画布上显示的分支：元信息 + 重放结果 */
@@ -295,7 +325,8 @@ const branches = computed<SimBranch[]>(() => {
       remote: m.remote,
       tracking: m.tracking,
       commits: st?.commits ?? [],
-      ahead: st?.ahead ?? 0
+      ahead: st?.ahead ?? 0,
+      behind: st?.behind ?? 0
     };
   });
 });
@@ -303,9 +334,8 @@ const branches = computed<SimBranch[]>(() => {
 /**
  * 画布上要画的所有线 = 已执行（实线）+ 待执行（虚线）。
  * 两者都画出来，人才看得出"这条线已经排上队了但还没生效"。
- * 左栏的单分支操作（direct）不画线，只出现在右侧操作流里。
  */
-const edges = computed<CanvasEdge[]>(() => [...ops.value, ...queue.value].filter((e) => !e.direct));
+const edges = computed<CanvasEdge[]>(() => [...ops.value, ...queue.value]);
 
 /** 待执行的条目（虚线样式用） */
 const queuedIds = computed(() => new Set(queue.value.map((q) => q.id)));
@@ -317,6 +347,258 @@ const byName = computed(() => new Map(branches.value.map((b) => [b.name, b])));
  */
 const headName = computed(() => meta.value.find((m) => m.isCurrent)?.name ?? '');
 const headBranch = computed(() => (headName.value ? byName.value.get(headName.value) : undefined) ?? null);
+
+/* ---------------- 右栏工作区的三个 Tab：差异 / 记录 / 历史 ---------------- */
+
+const sideTab = ref<'diff' | 'records' | 'history'>('diff');
+
+/** 差异面板：文件差异或某条提交的 diff */
+const DiffViewer = defineAsyncComponent(() => import('@/components/DiffViewer.vue'));
+
+const diffState = ref<{
+  title: string;
+  patch: string;
+  insertions: number;
+  deletions: number;
+  loading: boolean;
+  /** 不是 diff 正文（预演结果、报错信息），只能按纯文本展示 */
+  plain?: boolean;
+}>({
+  title: '',
+  patch: '',
+  insertions: 0,
+  deletions: 0,
+  loading: false
+});
+
+async function showFileDiff(path: string, staged: boolean): Promise<void> {
+  const id = repos.currentId;
+  sideTab.value = 'diff';
+  if (id === null) {
+    diffState.value = { title: path, patch: '', insertions: 0, deletions: 0, loading: false };
+    return;
+  }
+  diffState.value = { title: `${path}${staged ? '（已暂存）' : ''}`, patch: '', insertions: 0, deletions: 0, loading: true };
+  try {
+    const d = await api.getDiff(id, { path, staged });
+    diffState.value = {
+      title: `${path}${staged ? '（已暂存）' : ''}`,
+      patch: d.rawPatch ?? '',
+      insertions: d.insertions ?? 0,
+      deletions: d.deletions ?? 0,
+      loading: false
+    };
+  } catch (err) {
+    diffState.value = {
+      title: path,
+      patch: `读取差异失败：${err instanceof Error ? err.message : String(err)}`,
+      insertions: 0,
+      deletions: 0,
+      loading: false,
+      plain: true
+    };
+  }
+}
+
+async function showCommitDiff(sha: string): Promise<void> {
+  const id = repos.currentId;
+  sideTab.value = 'diff';
+  if (id === null) return;
+  diffState.value = { title: sha, patch: '', insertions: 0, deletions: 0, loading: true };
+  try {
+    const res = await api.getShow(id, sha);
+    const d = res.diff;
+    diffState.value = {
+      title: `${sha} · ${res.commit.subject || ''}`,
+      patch: d.rawPatch ?? '',
+      insertions: d.insertions ?? 0,
+      deletions: d.deletions ?? 0,
+      loading: false
+    };
+  } catch (err) {
+    diffState.value = {
+      title: sha,
+      patch: `读取提交失败：${err instanceof Error ? err.message : String(err)}`,
+      insertions: 0,
+      deletions: 0,
+      loading: false,
+      plain: true
+    };
+  }
+}
+
+/** 记录 Tab 内的四个分页 */
+const recordTab = ref<'stash' | 'backup' | 'worktree' | 'reflog'>('stash');
+const stashes = ref<StashInfo[]>([]);
+const worktrees = ref<WorktreeInfo[]>([]);
+const backups = ref<BackupList>({ branches: [], stashes: [] });
+const reflog = ref<ReflogEntry[]>([]);
+
+async function loadRecords(): Promise<void> {
+  const id = repos.currentId;
+  if (id === null) {
+    stashes.value = [];
+    worktrees.value = [];
+    backups.value = { branches: [], stashes: [] };
+    reflog.value = [];
+    return;
+  }
+  const [st, wt, bk, rl] = await Promise.all([
+    api.listStashes(id).catch(() => [] as StashInfo[]),
+    api.listWorktrees(id).then((r) => r.worktrees).catch(() => [] as WorktreeInfo[]),
+    api.listBackups(id).catch(() => ({ branches: [], stashes: [] }) as BackupList),
+    api.getReflog(id, 40).catch(() => [] as ReflogEntry[])
+  ]);
+  stashes.value = st;
+  worktrees.value = wt;
+  backups.value = bk;
+  reflog.value = rl;
+}
+
+/** 提交历史（历史 Tab 用） */
+const commitLog = ref<CommitInfo[]>([]);
+const commitLogMax = ref(50);
+
+async function loadCommitLog(): Promise<void> {
+  const id = repos.currentId;
+  if (id === null) {
+    commitLog.value = [];
+    return;
+  }
+  try {
+    commitLog.value = await api.getLog(id, { maxCount: commitLogMax.value });
+  } catch {
+    commitLog.value = [];
+  }
+}
+
+/* ---------------- 记录 Tab 的行内操作 ---------------- */
+
+function applyStash(s: StashInfo): void {
+  void wsPreviewAndConfirm('git_stash_apply', { index: s.index });
+}
+
+function popStash(s: StashInfo): void {
+  void wsPreviewAndConfirm('git_stash_pop', { index: s.index });
+}
+
+function dropStash(s: StashInfo): void {
+  ElMessageBox.confirm(`确定删除 ${s.ref} 吗？删除后不可直接恢复。`, '删除 stash', {
+    type: 'warning',
+    confirmButtonText: '删除',
+    cancelButtonText: '取消',
+    closeOnClickModal: false
+  })
+    .then(() => void wsPreviewAndConfirm('git_stash_drop', { index: s.index }))
+    .catch(() => undefined);
+}
+
+async function showStashDiff(s: StashInfo): Promise<void> {
+  const id = repos.currentId;
+  sideTab.value = 'diff';
+  if (id === null) return;
+  diffState.value = { title: s.ref, patch: '', insertions: 0, deletions: 0, loading: true };
+  try {
+    const res = await api.runTool(id, 'git_stash_show', { index: s.index });
+    const raw = typeof res.result === 'string' ? res.result : JSON.stringify(res.result ?? '', null, 2);
+    // stash show 回来的是 patch 正文，能交给 DiffViewer 解析
+    diffState.value = { title: s.ref, patch: raw, insertions: 0, deletions: 0, loading: false };
+  } catch (err) {
+    diffState.value = {
+      title: s.ref,
+      patch: `读取失败：${err instanceof Error ? err.message : String(err)}`,
+      insertions: 0,
+      deletions: 0,
+      loading: false,
+      plain: true
+    };
+  }
+}
+
+function openAddWorktree(): void {
+  askDialog.value = { open: true, kind: 'worktree', branch: '', value: '', extra: '' };
+}
+
+function removeWorktree(w: WorktreeInfo): void {
+  ElMessageBox.confirm(
+    `确定移除 worktree ${w.path}？不会删除主仓库。不要在 linked worktree 里当第二套工作区做 merge。`,
+    '移除 worktree',
+    { type: 'warning', confirmButtonText: '移除', cancelButtonText: '取消', closeOnClickModal: false }
+  )
+    .then(() => void wsPreviewAndConfirm('git_worktree_remove', { path: w.path }))
+    .catch(() => undefined);
+}
+
+/** 从记录里检出一条备份分支 / reflog 提交 */
+function checkoutFromRecord(ref: string): void {
+  void wsPreviewAndConfirm('git_checkout', { branch: ref });
+}
+
+/** 应用一条备份 stash：`backup/pre-op-*` 里的 stash 也是 stash@{n}，只是 index 靠后 */
+function applyBackupStash(ref: string): void {
+  const m = /stash@\{(\d+)\}/.exec(ref);
+  if (!m) {
+    ElMessage.warning(`无法从 ${ref} 解析出 stash 序号`);
+    return;
+  }
+  void wsPreviewAndConfirm('git_stash_apply', { index: Number(m[1]) });
+}
+
+/**
+ * 卡片上的「预演」：把这条分支合进当前分支，走只读 merge-tree 预演。
+ * 结果写进差异 Tab（用 pre 展示），不碰仓库、不进操作流。
+ */
+async function previewMergeInto(fromName: string): Promise<void> {
+  const id = repos.currentId;
+  const head = headBranch.value;
+  sideTab.value = 'diff';
+  if (id === null) {
+    ElMessage.warning('没有打开仓库');
+    return;
+  }
+  if (!head) {
+    ElMessage.warning('仓库没有检出的本地分支');
+    return;
+  }
+  if (head.name === fromName) {
+    ElMessage.warning('不能把分支合进它自己');
+    return;
+  }
+  diffState.value = { title: `预演 ${fromName} → ${head.name}`, patch: '', insertions: 0, deletions: 0, loading: true };
+  try {
+    const res = await api.mergeRehearse(id, { into: head.name, from: fromName, fetch: false });
+    const lines: string[] = [];
+    lines.push(`into: ${head.name}`);
+    lines.push(`from: ${fromName}`);
+    lines.push(`结果: ${res.outcome}`);
+    if (res.alreadyUpToDate) lines.push('已是最新，无需合并');
+    if (res.unrelatedHistories) lines.push('两条分支没有共同祖先（unrelated histories）');
+    if (res.conflictFiles?.length) {
+      lines.push('');
+      lines.push(`冲突文件（${res.conflictFiles.length}）：`);
+      for (const f of res.conflictFiles) lines.push(`  ${f.path}`);
+    }
+    lines.push('');
+    lines.push('这是只读预演，仓库没有任何改动。');
+    diffState.value = {
+      title: `预演 ${fromName} → ${head.name}`,
+      patch: lines.join('\n'),
+      insertions: 0,
+      deletions: 0,
+      loading: false,
+      plain: true
+    };
+  } catch (err) {
+    diffState.value = {
+      title: `预演 ${fromName} → ${head.name}`,
+      patch: `预演失败：${err instanceof Error ? err.message : String(err)}`,
+      insertions: 0,
+      deletions: 0,
+      loading: false,
+      plain: true
+    };
+  }
+}
 /** 取分支的静态元信息（左栏要用 isCurrent 标「当前」） */
 function metaOf(name: string): BranchMeta | undefined {
   return meta.value.find((m) => m.name === name);
@@ -325,8 +607,9 @@ function metaOf(name: string): BranchMeta | undefined {
  * `selected` 只是「画布焦点」（点一下某张卡高亮它），**不代表当前分支**。
  * 当前分支一律用 headBranch（仓库真实 HEAD）。
  */
-const stagedFiles = computed(() => files.value.filter((f) => f.staged));
-const changedFiles = computed(() => files.value.filter((f) => !f.staged));
+const conflictedFiles = computed(() => files.value.filter((f) => f.conflicted));
+const stagedFiles = computed(() => files.value.filter((f) => f.staged && !f.conflicted));
+const changedFiles = computed(() => files.value.filter((f) => !f.staged && !f.conflicted));
 const nodeKeys = computed(() => new Set(nodes.value.map((n) => n.key)));
 /** 真实远程列表：Fetch 按钮据此决定抓哪个 */
 const remotes = ref<RemoteInfo[]>([]);
@@ -362,11 +645,19 @@ function shortSha(s: string): string {
 }
 
 function seedSample(): void {
-  const sample: Array<{ name: string; remote: boolean; tracking?: string; ahead: number; commits: SimCommit[] }> = [
+  const sample: Array<{
+    name: string;
+    remote: boolean;
+    tracking?: string;
+    ahead: number;
+    behind: number;
+    commits: SimCommit[];
+  }> = [
     {
       name: 'origin/main',
       remote: true,
       ahead: 0,
+      behind: 0,
       commits: [
         { sha: 'c0a3e12', subject: '发布 1.4.0' },
         { sha: 'b71d9c4', subject: '修复登录超时' },
@@ -377,6 +668,7 @@ function seedSample(): void {
       name: 'origin/feature/search',
       remote: true,
       ahead: 0,
+      behind: 0,
       commits: [
         { sha: 'f20c7d1', subject: '搜索：补空态' },
         { sha: 'f11a2b3', subject: '搜索：结果高亮' },
@@ -387,6 +679,7 @@ function seedSample(): void {
       name: 'main',
       remote: false,
       ahead: 0,
+      behind: 1,
       tracking: 'origin/main',
       commits: [
         { sha: 'c0a3e12', subject: '发布 1.4.0' },
@@ -398,6 +691,7 @@ function seedSample(): void {
       name: 'feature/search',
       remote: false,
       ahead: 2,
+      behind: 0,
       tracking: 'origin/feature/search',
       commits: [
         { sha: 'f20c7d1', subject: '搜索：补空态' },
@@ -409,6 +703,7 @@ function seedSample(): void {
       name: 'hotfix/login',
       remote: false,
       ahead: 1,
+      behind: 0,
       commits: [
         { sha: 'h31b8e0', subject: '登录：兜底提示' },
         { sha: 'c0a3e12', subject: '发布 1.4.0' },
@@ -424,7 +719,7 @@ function seedSample(): void {
     tracking,
     isCurrent: name === 'main'
   }));
-  base.value = new Map(sample.map((b) => [b.name, { commits: b.commits, ahead: b.ahead }]));
+  base.value = new Map(sample.map((b) => [b.name, { commits: b.commits, ahead: b.ahead, behind: b.behind }]));
   files.value = [
     { path: 'packages/web/src/views/DragBoardView.vue', staged: false, status: 'M' },
     { path: 'packages/web/src/App.vue', staged: false, status: 'M' },
@@ -491,11 +786,25 @@ async function readSnapshot(id: number): Promise<Snapshot> {
     return out.length ? out : [{ sha: shortSha(tipSha), subject: `HEAD · ${shortSha(tipSha)}` }];
   }
 
-  const stagedList = status.staged.map((f) => ({ path: f.path, staged: true, status: f.indexStatus || 'M' }));
-  const changedList = [
+  const stagedList: SimFile[] = status.staged.map((f) => ({
+    path: f.path,
+    staged: true,
+    status: f.indexStatus || 'M'
+  }));
+  const changedList: SimFile[] = [
     ...status.unstaged.map((f) => ({ path: f.path, staged: false, status: f.workTreeStatus || 'M' })),
-    ...status.untracked.map((p) => ({ path: p, staged: false, status: '?' }))
+    ...status.untracked.map((p) => ({ path: p, staged: false, status: '?', untracked: true }))
   ];
+  /**
+   * 冲突文件必须单列：核心层 getStatus 已把 conflicted 从 unstaged 里排除，
+   * 不在这里补一份，界面上「暂存」和「更改」两区都看不到它们。
+   */
+  const conflictedList: SimFile[] = status.conflicted.map((p) => ({
+    path: p,
+    staged: false,
+    status: 'U',
+    conflicted: true
+  }));
   return {
     meta: branchRes.branches.map((b) => ({
       name: b.name,
@@ -503,8 +812,13 @@ async function readSnapshot(id: number): Promise<Snapshot> {
       tracking: b.upstream ?? undefined,
       isCurrent: b.current
     })),
-    base: new Map(branchRes.branches.map((b) => [b.name, { commits: historyOf(b.commit), ahead: b.ahead ?? 0 }])),
-    files: [...stagedList, ...changedList],
+    base: new Map(
+      branchRes.branches.map((b) => [
+        b.name,
+        { commits: historyOf(b.commit), ahead: b.ahead ?? 0, behind: b.behind ?? 0 }
+      ])
+    ),
+    files: [...conflictedList, ...stagedList, ...changedList],
     remotes: remoteList,
     operation: status.operation ?? 'none'
   };
@@ -531,6 +845,7 @@ async function loadFromRepo(): Promise<void> {
     dropExpandBackup();
     loadBoard();
     await loadTags(id);
+    await Promise.all([loadRecords(), loadCommitLog()]);
   } catch {
     seedSample();
     ElMessage.warning('读取真实仓库失败，已切到示例数据');
@@ -668,7 +983,7 @@ async function expandCommits(key: string): Promise<void> {
         // 第一次展开前记下原始提交，供清空画布时还原
         if (st && !expandBackup.has(key)) expandBackup.set(key, cloneState(st));
         const next = new Map(base.value);
-        next.set(key, { commits: full, ahead: st?.ahead ?? 0 });
+        next.set(key, { commits: full, ahead: st?.ahead ?? 0, behind: st?.behind ?? 0 });
         base.value = next;
       }
       historyLoaded.value = new Set([...historyLoaded.value, key]);
@@ -815,14 +1130,14 @@ function removeNode(key: string): void {
 
 /** 卡片头部的小标记：它作为目标收到的最近一条**已执行**操作 */
 function receivedLabel(key: string): string {
-  const last = [...ops.value].reverse().find((o) => (o.direct ? o.opKey === key : o.to === key));
+  const last = [...ops.value].reverse().find((o) => o.to === key);
   if (!last) return '';
-  return last.direct ? '已执行' : `已${last.label}`;
+  return `已${last.label}`;
 }
 
 /** 这张卡还有几条排队中的操作（未执行，不影响卡片上的提交） */
 function queuedCountOf(key: string): number {
-  return queue.value.filter((q) => (q.direct ? q.opKey === key : q.to === key || q.from === key)).length;
+  return queue.value.filter((q) => q.to === key || q.from === key).length;
 }
 
 /** 从画布上撤掉一条线：只是把这条操作从序列里去掉，其余全部重放 */
@@ -898,6 +1213,8 @@ interface NodeDrag {
 interface LinkDrag {
   from: string;
   commit?: string;
+  /** 按住 Shift 起线 = 变基（方向：from 被重写，落点只是基线） */
+  rebase: boolean;
   /** 起点（画布坐标） */
   sx: number;
   sy: number;
@@ -972,6 +1289,7 @@ function beginLink(ev: PointerEvent, key: string, commit?: SimCommit): void {
   link.value = {
     from: key,
     commit: commit?.sha,
+    rebase: !commit && ev.shiftKey,
     sx: p.x,
     sy: p.y,
     x: p.x,
@@ -1031,6 +1349,13 @@ function pickHint(target: string): string {
   return '这个方向接不上';
 }
 
+/** 起线时的提示语：区分合并 / 变基 / 拉取 / 推送 */
+function linkStartHint(l: LinkDrag): string {
+  if (l.commit) return `已拿起提交 ${l.commit} 的线，点一张本地分支卡片接上`;
+  if (l.rebase) return `已拿起 ${l.from} 的变基线（Shift），点一张本地卡片作为基线`;
+  return `已拿起 ${l.from} 的线，点一张卡片接上；点空白处取消`;
+}
+
 function onLinkMove(ev: PointerEvent): void {
   const l = link.value;
   if (!l) return;
@@ -1048,14 +1373,14 @@ function onLinkMove(ev: PointerEvent): void {
 }
 
 /** 这条线能不能落到 target */
-function canLink(l: { from: string; commit?: string }, target: string): boolean {
+function canLink(l: { from: string; commit?: string; rebase?: boolean }, target: string): boolean {
   if (!target || l.from === target) return false;
   const from = branchOf(l.from);
   const to = branchOf(target);
   if (!from || !to) return false;
   // 提交只能拣选到本地分支
   if (l.commit) return !to.remote;
-  // 远程只接本地（拉取）；本地可接本地（合并）或远程（推送）
+  // 远程只接本地（拉取）；本地可接本地（合并 / 变基）或远程（推送）
   if (from.remote) return !to.remote;
   return true;
 }
@@ -1105,15 +1430,9 @@ function endLink(ev: PointerEvent): void {
   // 只点了一下、没拖到任何卡片：转成「待接」状态，等下一次点击选目标
   const moved = Math.hypot(ev.clientX - l.client0.x, ev.clientY - l.client0.y) > 4;
   if (!moved) {
-    if (l.commit) {
-      l.pin = true;
-      l.hover = '';
-      ElMessage.info(`已拿起提交 ${l.commit} 的线，点一张本地分支卡片接上`);
-      return;
-    }
     l.pin = true;
     l.hover = '';
-    ElMessage.info(`已拿起 ${l.from} 的线，点一张卡片接上；点空白处取消`);
+    ElMessage.info(linkStartHint(l));
     return;
   }
 
@@ -1122,7 +1441,7 @@ function endLink(ev: PointerEvent): void {
 }
 
 /** 由一条线推导出要入队的操作（不弹确认、不当场生效） */
-function queuedFor(l: { from: string; commit?: string }, target: string): EdgeDraft | null {
+function queuedFor(l: { from: string; commit?: string; rebase?: boolean }, target: string): EdgeDraft | null {
   const from = branchOf(l.from);
   const to = branchOf(target);
   if (!from || !to) return null;
@@ -1133,7 +1452,18 @@ function queuedFor(l: { from: string; commit?: string }, target: string): EdgeDr
   }
   if (from.remote) return { from: from.name, to: to.name, kind: 'pull', label: '拉取' };
   if (to.remote) return { from: from.name, to: to.name, kind: 'push', label: '推送' };
+  // 本地对本地：默认合并，按住 Shift 是变基
+  if (l.rebase) return { from: from.name, to: to.name, kind: 'rebase', label: '变基' };
   return { from: from.name, to: to.name, kind: 'merge', label: '合并' };
+}
+
+/**
+ * 左栏右键「变基到…」：语义与连线一致，from 被重写、to 只是基线。
+ * 单独一个函数，是因为它不经过拖拽。
+ */
+function enqueueRebase(fromName: string, ontoName: string): void {
+  if (!branchOf(fromName) || !branchOf(ontoName)) return;
+  enqueue({ from: fromName, to: ontoName, kind: 'rebase', label: '变基' });
 }
 
 /**
@@ -1175,6 +1505,16 @@ function stepsForQueued(d: EdgeDraft): QueuedStep[] {
     return steps;
   }
 
+  if (d.kind === 'rebase') {
+    // 与 merge / pull / cherry-pick 方向相反：into 是被重写的那条分支，branch 是基线
+    steps.push({
+      tool: 'git_rebase',
+      params: { branch: d.to, into: d.from },
+      command: `git rebase ${d.to}`
+    });
+    return steps;
+  }
+
   if (d.kind === 'pull') {
     steps.push({
       tool: 'git_pull',
@@ -1197,6 +1537,7 @@ function primaryTool(d: EdgeDraft): string {
   if (d.kind === 'cherry_pick') return 'git_cherry_pick';
   if (d.kind === 'push') return 'git_push';
   if (d.kind === 'pull') return 'git_pull';
+  if (d.kind === 'rebase') return 'git_rebase';
   return 'git_merge';
 }
 
@@ -1329,8 +1670,7 @@ function onCanvasKeydown(ev: KeyboardEvent): void {
 }
 
 /**
- * 操作流：统一由 ops 派生。画布连线可 × 撤销；
- * 左栏单分支操作（direct）已经真实改过仓库，不能撤销，所以不带 edgeId、没有 ×。
+ * 操作流：统一由 ops 派生。每行都可 × 撤销（把这条操作从序列里去掉，其余重放）。
  */
 const logs = computed<LogRow[]>(() =>
   ops.value
@@ -1341,7 +1681,7 @@ const logs = computed<LogRow[]>(() =>
       tool: op.tool ?? toolOfKind(op.kind),
       command: op.command ?? '',
       detail: '已执行',
-      edgeId: op.direct ? undefined : op.id
+      edgeId: op.id
     }))
     // 时间倒序；同一秒内用 id 兜底
     .sort((a, b) => {
@@ -1351,10 +1691,10 @@ const logs = computed<LogRow[]>(() =>
 );
 
 function labelOfOp(op: CanvasEdge): string {
-  if (op.direct) return op.label;
   if (op.kind === 'cherry_pick') return `把 ${op.commit ?? ''} 拣选到 ${op.to}`;
   if (op.kind === 'push') return `把 ${op.from} 推送到 ${op.to}`;
   if (op.kind === 'pull') return `把 ${op.from} 拉取到 ${op.to}`;
+  if (op.kind === 'rebase') return `把 ${op.from} 变基到 ${op.to}`;
   return `把 ${op.from} 合并进 ${op.to}`;
 }
 
@@ -1362,6 +1702,7 @@ function toolOfKind(kind: EdgeKind): string {
   if (kind === 'cherry_pick') return 'git_cherry_pick';
   if (kind === 'push') return 'git_push';
   if (kind === 'pull') return 'git_pull';
+  if (kind === 'rebase') return 'git_rebase';
   return 'git_merge';
 }
 
@@ -1696,8 +2037,7 @@ async function refreshAfterRun(): Promise<void> {
     ops.value = [];
     const names = new Set(snap.meta.map((m) => m.name));
     nodes.value = nodes.value.filter((n) => names.has(n.key));
-    // direct 项（左栏单分支操作）没有 from/to，不能按分支名过滤，否则会被误删
-    queue.value = queue.value.filter((q) => q.direct || (names.has(q.from) && names.has(q.to)));
+    queue.value = queue.value.filter((q) => names.has(q.from) && names.has(q.to));
     await loadTags(id);
   } catch {
     /* 刷新失败不影响已执行的结果 */
@@ -1759,7 +2099,7 @@ async function checkResolvable(op: CanvasEdge): Promise<'done' | 'conflicts' | '
   if (id === null) return 'unknown';
   // 只对「合进本地分支」这类能预演的操作用预演判断
   if (op.kind !== 'merge' && op.kind !== 'pull') return 'unknown';
-  if (op.direct || metaOf(op.to)?.remote) return 'unknown';
+  if (metaOf(op.to)?.remote) return 'unknown';
   try {
     const res = await api.mergeRehearse(id, { into: op.to, from: op.from, fetch: false });
     if (res.alreadyUpToDate || res.situation === 'already_merged') return 'done';
@@ -1895,10 +2235,10 @@ function stepsOfOp(op: CanvasEdge): QueuedStep[] {
 
 /** 一个节点的注释：左栏操作用自己的标签，连线按 kind 写 */
 function commentOfOp(op: CanvasEdge): string {
-  if (op.direct) return `# ${op.label}`;
   if (op.kind === 'cherry_pick') return `# 把 ${op.commit ?? ''} 拣选到 ${op.to}`;
   if (op.kind === 'push') return `# 把 ${op.from} 推到 ${op.to}`;
   if (op.kind === 'pull') return `# 从 ${op.from} 拉取到 ${op.to}`;
+  if (op.kind === 'rebase') return `# 把 ${op.from} 变基到 ${op.to}（重写 ${op.from} 的历史）`;
   return `# 把 ${op.from} 合并进 ${op.to}`;
 }
 
@@ -1949,87 +2289,123 @@ function isConflictError(err: { code?: string; message?: string } | undefined): 
   return /conflict|CONFLICT/i.test(err.message ?? '');
 }
 
-/* ---------------- 左栏右键 / 工具条：入操作流 ---------------- */
+/* ---------------- 分支级一元操作：立即执行，不进画布 ---------------- */
 
 /**
- * 左栏的单分支操作也进同一个操作流排队，点「执行全部」统一执行。
- * 它们不画连线（`direct: true`），也不参与提交重放。
+ * 分支级一元操作（检出 / 合并到当前 / 推送 / 拉取 / 抓取 / 删除 / 打标签 /
+ * 新建分支 / 强制推送 / 硬重置 / 清理）作用域是「一条分支」或「整个仓库」，
+ * 跟画布那种「跨分支关系」无关，所以**立即执行**：
+ * dry-run 预览 → 确认 → runTool，一次一个确认框，不进操作流、不画线。
+ *
+ * 画布只负责二元关系（merge / rebase / push / pull / cherry-pick 的连线），
+ * 那条路才排队。
  */
-function enqueueDirect(label: string, steps: QueuedStep[], extra: Partial<CanvasEdge> = {}): void {
-  if (!steps.length) return;
-  // 同一条命令不重复排
-  if (queue.value.some((q) => q.direct && q.label === label)) {
-    ElMessage.info(`「${label}」已经在操作流里了`);
+async function runDirect(label: string, tool: string, params: Record<string, unknown> = {}): Promise<void> {
+  if (blockedByOperation()) return;
+  const id = repos.currentId;
+  if (id === null) {
+    ElMessage.warning('没有打开仓库');
     return;
   }
-  pushHistory();
-  queue.value.push({
-    id: `q${++edgeSeq}`,
-    from: '',
-    to: '',
-    kind: 'merge',
-    label,
-    steps,
-    tool: steps[steps.length - 1]!.tool,
-    command: steps[steps.length - 1]!.command,
-    direct: true,
-    ...extra
-  });
-  blockedId.value = '';
-  skippedIds.value = [];
-  const count = steps.length > 1 ? `（${steps.length} 步）` : '';
-  ElMessage.success(`「${label}」已加入操作流${count}，点「执行全部」才会生效`);
+  try {
+    const dry = await api.runTool(id, tool, { ...params, dryRun: true });
+    if (!dry.success) {
+      ElMessage.error(`${label}：${dry.error?.message ?? '预览失败'}`);
+      return;
+    }
+    const preview = (dry.preview ?? null) as { command?: string; risk?: string; note?: string } | null;
+    // preview.command 已经是完整命令（含 git 前缀），不要再拼 args
+    const cmd = preview?.command || tool.replace(/^git_/, 'git ').replace(/_/g, ' ');
+    const risky = preview?.risk === 'high' || preview?.risk === 'dangerous';
+    try {
+      await ElMessageBox.confirm(
+        h('div', { class: 'gc-script-box' }, [
+          h('p', { style: 'margin:0 0 6px' }, label),
+          h('pre', { class: 'mono', style: 'margin:0 0 6px;white-space:pre-wrap' }, cmd),
+          preview?.note ? h('p', { style: 'margin:0;font-size:12px;opacity:.75' }, preview.note) : null,
+          risky
+            ? h(
+                'p',
+                { style: 'margin:6px 0 0;font-size:12px;color:var(--gc-red)' },
+                '高风险操作，执行前会自动建 backup/pre-op-* 备份分支'
+              )
+            : null
+        ]),
+        '确认执行',
+        { confirmButtonText: '执行', cancelButtonText: '取消', closeOnClickModal: false }
+      );
+    } catch {
+      return;
+    }
+    const res = await api.runTool(id, tool, params);
+    if (!res.success) {
+      ElMessage.error(`${label}：${res.error?.message ?? '执行失败'}`);
+      return;
+    }
+    ElMessage.success(res.backupCreated ? `${label} 完成（已备份）` : `${label} 完成`);
+    await refreshAfterDirect();
+  } catch (err) {
+    ElMessage.error(`${label}：${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+/**
+ * 一元操作执行完重读仓库。
+ * 与 refreshAfterRun 的区别：那条是画布批量跑完后的收尾（会清 ops），
+ * 这里只重读数据，不动画布上已放行的连线。
+ */
+async function refreshAfterDirect(): Promise<void> {
+  const id = repos.currentId;
+  if (id === null) return;
+  try {
+    const snap = await readSnapshot(id);
+    meta.value = snap.meta;
+    base.value = snap.base;
+    files.value = snap.files;
+    remotes.value = snap.remotes;
+    operation.value = snap.operation;
+    historyLoaded.value = new Set();
+    dropExpandBackup();
+    const names = new Set(snap.meta.map((m) => m.name));
+    nodes.value = nodes.value.filter((n) => names.has(n.key));
+    // 队列里只剩画布连线；分支被删了就把它相关的线一起清掉
+    queue.value = queue.value.filter((q) => names.has(q.from) && names.has(q.to));
+    await Promise.all([loadTags(id), loadRecords(), loadCommitLog()]);
+  } catch {
+    /* 刷新失败不影响已执行的结果 */
+  }
 }
 
 /** 检出 */
 function checkoutBranch(name: string): void {
-  enqueueDirect(`检出 ${name}`, [{ tool: 'git_checkout', params: { branch: name }, command: `git switch ${name}` }], {
-    opKey: name
-  });
+  void runDirect(`检出 ${name}`, 'git_checkout', { branch: name });
 }
 
 /** 合并到当前分支：git_merge 恒作用于 HEAD */
 function mergeIntoHead(fromName: string): void {
-  enqueueDirect(
-    `把 ${fromName} 合并进当前分支`,
-    [{ tool: 'git_merge', params: { branch: fromName }, command: `git merge ${fromName}` }],
-    // 标记来源分支：合并进的是当前分支，来源卡片上标「待执行」更有意义
-    { opKey: fromName }
-  );
+  void runDirect(`把 ${fromName} 合并进当前分支`, 'git_merge', { branch: fromName });
 }
 
 /** 推送：git_push 不改 HEAD */
 function pushBranch(localName: string, remoteName: string): void {
   const remote = remoteName.split('/')[0] ?? 'origin';
-  enqueueDirect(
-    `把 ${localName} 推到 ${remoteName}`,
-    [{ tool: 'git_push', params: { remote, branch: localName }, command: `git push ${remote} ${localName}` }],
-    { opKey: localName }
-  );
+  void runDirect(`把 ${localName} 推到 ${remoteName}`, 'git_push', { remote, branch: localName });
 }
 
 /** 拉取：直接把目标分支作为 into 传下去，核心层在 worktree 里执行，不需要先检出 */
 function pullInto(localName: string, remoteName: string): void {
   const remote = remoteName.split('/')[0] ?? 'origin';
   const remoteBranch = remoteName.split('/').slice(1).join('/');
-  enqueueDirect(
-    `把 ${remoteName} 拉取到 ${localName}`,
-    [
-      {
-        tool: 'git_pull',
-        params: { remote, branch: remoteBranch, into: localName },
-        command: `git pull ${remote} ${remoteBranch}`
-      }
-    ],
-    { opKey: localName }
-  );
+  void runDirect(`把 ${remoteName} 拉取到 ${localName}`, 'git_pull', {
+    remote,
+    branch: remoteBranch,
+    into: localName
+  });
 }
 
-/** 抓取：全仓级，不对应某一条分支，所以只进操作流、不标卡片 */
+/** 抓取：全仓级 */
 function doFetch(remote: string): void {
-  enqueueDirect(`抓取 ${remote}`, [
-    { tool: 'git_fetch', params: { remote }, command: `git fetch --prune --no-tags ${remote}` }
-  ]);
+  void runDirect(`抓取 ${remote}`, 'git_fetch', { remote });
 }
 
 /* ---------------- 右栏「工作区」：真实执行 ---------------- */
@@ -2056,7 +2432,6 @@ async function refreshWorkspace(): Promise<void> {
     /* 刷新失败不影响已执行的结果 */
   }
 }
-
 /** 确认后真执行，成功后重读工作区 */
 async function onWorkspaceConfirmed(backupBranch?: boolean): Promise<void> {
   const tool = wsPending.value?.tool;
@@ -2066,6 +2441,12 @@ async function onWorkspaceConfirmed(backupBranch?: boolean): Promise<void> {
   if (tool === 'git_add' || tool === 'git_unstage') pickedFiles.value = [];
   if (tool === 'git_commit') commitMessage.value = '';
   await refreshWorkspace();
+  // 记录类操作会改动 stash / worktree / 备份，重读一份
+  if (tool?.startsWith('git_stash') || tool?.startsWith('git_worktree')) await loadRecords();
+  // 这些会改 HEAD 或历史，历史 Tab 也要重读
+  if (tool === 'git_commit' || tool === 'git_checkout' || tool === 'git_clean' || tool === 'git_reset_hard') {
+    await loadCommitLog();
+  }
 }
 
 /** 文件换区：整批走 git_add / git_unstage */
@@ -2074,73 +2455,160 @@ function moveFiles(paths: string[], toStaged: boolean): void {
   void wsPreviewAndConfirm(toStaged ? 'git_add' : 'git_unstage', { paths });
 }
 
+/** 一键全部暂存 / 全部取消暂存，对齐状态页的 stageAll / unstageAll */
+function stageAll(): void {
+  if (!changedFiles.value.length) {
+    ElMessage.info('没有可暂存的文件');
+    return;
+  }
+  void wsPreviewAndConfirm('git_add', {});
+}
+
+function unstageAll(): void {
+  if (!stagedFiles.value.length) {
+    ElMessage.info('暂存区是空的');
+    return;
+  }
+  void wsPreviewAndConfirm('git_unstage', { paths: stagedFiles.value.map((f) => f.path) });
+}
+
+/**
+ * 提交：勾选了已暂存的文件就只提交这些，没勾就提交整个暂存区。
+ * `git_commit` 的 `paths` 只对已暂存的内容生效，所以先按 staged 过滤，避免把未暂存路径传进去。
+ */
 function doCommit(): void {
   const msg = commitMessage.value.trim();
   if (!msg) {
     ElMessage.warning('先写提交信息');
     return;
   }
-  if (!files.value.some((f) => f.staged)) {
+  if (!stagedFiles.value.length) {
     ElMessage.warning('暂存区是空的；先把文件拖到「暂存」');
     return;
   }
-  void wsPreviewAndConfirm('git_commit', { message: msg });
+  const pickedStaged = pickedFiles.value.filter((p) => stagedFiles.value.some((f) => f.path === p));
+  const params: Record<string, unknown> = { message: msg };
+  if (pickedStaged.length) params.paths = pickedStaged;
+  void wsPreviewAndConfirm('git_commit', params);
 }
 
+/**
+ * Stash：勾选了文件就只 stash 这些（对齐状态页的选择性 stash），
+ * 没勾就整仓 stash 并带上未跟踪文件。
+ */
 function doStash(): void {
   if (!files.value.length) {
     ElMessage.warning('工作区没有更改');
     return;
   }
-  void wsPreviewAndConfirm('git_stash', { includeUntracked: true });
+  const picked = pickedFiles.value.filter((p) => changedFiles.value.some((f) => f.path === p));
+  const params: Record<string, unknown> = {};
+  if (picked.length) {
+    params.paths = picked;
+    if (files.value.some((f) => f.untracked && picked.includes(f.path))) params.includeUntracked = true;
+  } else {
+    params.includeUntracked = true;
+  }
+  void wsPreviewAndConfirm('git_stash', params);
 }
 
-/* ---------------- 分支级操作：入操作流（左栏右键） ---------------- */
+/* ---------------- 分支级操作：立即执行（左栏右键 / 顶部「更多」） ---------------- */
 
 /** 新建分支：起点可选，缺省 HEAD */
 function createBranch(name: string, startPoint?: string): void {
-  const cmd = startPoint ? `git switch -c ${name} ${startPoint}` : `git switch -c ${name}`;
   const params: Record<string, unknown> = { name };
   if (startPoint) params.startPoint = startPoint;
-  enqueueDirect(`新建分支 ${name}${startPoint ? `（从 ${startPoint}）` : ''}`, [
-    { tool: 'git_branch_create', params, command: cmd }
-  ]);
+  void runDirect(`新建分支 ${name}${startPoint ? `（从 ${startPoint}）` : ''}`, 'git_branch_create', params);
 }
 
 /** 删除 / 强制删除分支 */
 function deleteBranch(name: string, force: boolean): void {
-  enqueueDirect(
+  void runDirect(
     `${force ? '强制删除' : '删除'}分支 ${name}`,
-    [
-      {
-        tool: force ? 'git_branch_delete_force' : 'git_branch_delete',
-        params: { name },
-        command: `git branch ${force ? '-D' : '-d'} ${name}`
-      }
-    ],
-    { opKey: name }
+    force ? 'git_branch_delete_force' : 'git_branch_delete',
+    { name }
   );
 }
 
-/** 打标签：commit 指向被右键的那条分支，不是恒打 HEAD */
-function createTag(name: string, branch: string): void {
-  enqueueDirect(
-    `在 ${branch} 上打标签 ${name}`,
-    [{ tool: 'git_tag_create', params: { name, commit: branch }, command: `git tag ${name} ${branch}` }],
-    { opKey: branch }
-  );
+/** 打标签：commit 指向被右键的那条分支，不是恒打 HEAD；可带附注消息 */
+function createTag(name: string, branch: string, message?: string): void {
+  const params: Record<string, unknown> = { name, commit: branch };
+  if (message) params.message = message;
+  void runDirect(`在 ${branch} 上打标签 ${name}`, 'git_tag_create', params);
 }
+
+/** 强制推送：高风险，dry-run 预览里能看到 --force-with-lease */
+function pushBranchForce(localName: string, remoteName: string): void {
+  const remote = remoteName.split('/')[0] ?? 'origin';
+  void runDirect(`强制推送 ${localName} 到 ${remoteName}`, 'git_push_force', { remote, branch: localName });
+}
+
+/** 硬重置到某条分支 / 某个提交：高风险 */
+function resetHardTo(target: string): void {
+  void runDirect(`硬重置到 ${target}`, 'git_reset_hard', { target });
+}
+
+/** 清理未跟踪文件：全仓级，无参数 */
+function cleanUntracked(): void {
+  void runDirect('清理未跟踪文件', 'git_clean', {});
+}
+
+/** 顶栏「硬重置」：弹输入框，默认填当前分支，也可填任意提交 */
+function openResetDialog(): void {
+  const head = headBranch.value;
+  askDialog.value = { open: true, kind: 'reset', branch: head?.name ?? '', value: head?.name ?? 'HEAD', extra: '' };
+}
+
+/** 一元操作统一入口：工作区卡在 merge / rebase / cherry-pick 时不让执行 */
+function blockedByOperation(): boolean {
+  if (operation.value === 'none') return false;
+  ElMessage.warning(`工作区正在 ${operation.value}，先继续或中止，再执行新操作`);
+  return true;
+}
+
+const askTitle = computed(() => {
+  const d = askDialog.value;
+  if (d.kind === 'tag') return `在 ${d.branch} 上打标签`;
+  if (d.kind === 'worktree') return '添加 worktree';
+  if (d.kind === 'reset') return '硬重置';
+  return `从 ${d.branch} 新建分支`;
+});
+
+const askPlaceholder = computed(() => {
+  const d = askDialog.value;
+  if (d.kind === 'tag') return '标签名，如 v1.0.0';
+  if (d.kind === 'worktree') return 'worktree 绝对路径，如 D:\\wt\\hotfix';
+  if (d.kind === 'reset') return '重置到哪个提交或分支，如 HEAD~2 / origin/main';
+  return '新分支名，如 feature/x';
+});
 
 function confirmAsk(): void {
   const d = askDialog.value;
   const v = d.value.trim();
   if (!v) {
-    ElMessage.warning(d.kind === 'tag' ? '请输入标签名' : '请输入分支名');
+    const hint =
+      d.kind === 'tag'
+        ? '请输入标签名'
+        : d.kind === 'worktree'
+          ? '请填写 worktree 的绝对路径'
+          : d.kind === 'reset'
+            ? '请输入要重置到的提交或分支'
+            : '请输入分支名';
+    ElMessage.warning(hint);
     return;
   }
   askDialog.value = { ...d, open: false };
-  if (d.kind === 'tag') createTag(v, d.branch);
+  if (d.kind === 'tag') createTag(v, d.branch, d.extra.trim() || undefined);
+  else if (d.kind === 'worktree') addWorktree(v, d.extra.trim());
+  else if (d.kind === 'reset') resetHardTo(v);
   else createBranch(v, d.branch);
+}
+
+/** 添加 worktree：path 必填，起点可选（缺省 HEAD） */
+function addWorktree(path: string, startPoint: string): void {
+  const params: Record<string, unknown> = { path };
+  if (startPoint) params.startPoint = startPoint;
+  void wsPreviewAndConfirm('git_worktree_add', params);
 }
 
 /**
@@ -2175,18 +2643,12 @@ function continueTool(): string {
 }
 
 function doAbort(): void {
-  const tool = abortTool();
-  enqueueDirect('中止当前操作', [
-    { tool, params: {}, command: tool.replace('git_', 'git ').replace(/_/g, ' ').replace(' abort', ' --abort') }
-  ]);
+  void runDirect('中止当前操作', abortTool(), {});
 }
 
 function doContinue(): void {
-  // 工作区冲突的收尾由网页三栏选边完成，这里不带 files
-  const tool = continueTool();
-  enqueueDirect('完成冲突收尾并继续', [
-    { tool, params: {}, command: tool.replace('git_', 'git ').replace(/_/g, ' ').replace(' continue', ' --continue') }
-  ]);
+  // 工作区冲突的收尾由人自己在编辑器里做完，这里不带 files
+  void runDirect('完成冲突收尾并继续', continueTool(), {});
 }
 
 /** 左栏分支的右键菜单 */
@@ -2198,8 +2660,7 @@ function openCatMenu(ev: MouseEvent, name: string): void {
   ev.stopPropagation();
   const b = branchOf(name);
   if (!b) return;
-  const items = b.remote ? 4 : b.tracking ? 7 : 6;
-  const w = 200;
+  const items = b.remote ? 5 : b.tracking ? 13 : 12;  const w = 210;
   const h = items * 30 + 8;
   let x = ev.clientX;
   let y = ev.clientY;
@@ -2232,17 +2693,7 @@ function onCatMenu(cmd: string): void {
   if (cmd === 'checkout-as') {
     // 远程分支检成本地同名分支：git_checkout 带 newBranch 就会建并跟踪
     const local = b.name.split('/').slice(1).join('/') || b.name;
-    enqueueDirect(
-      `把 ${b.name} 检出为本地分支 ${local}`,
-      [
-        {
-          tool: 'git_checkout',
-          params: { branch: b.name, newBranch: local },
-          command: `git switch -c ${local} ${b.name}`
-        }
-      ],
-      { opKey: b.name }
-    );
+    void runDirect(`把 ${b.name} 检出为本地分支 ${local}`, 'git_checkout', { branch: b.name, newBranch: local });
     return;
   }
   if (cmd === 'merge') {
@@ -2284,7 +2735,42 @@ function onCatMenu(cmd: string): void {
     return;
   }
   if (cmd === 'tag') {
-    askDialog.value = { open: true, kind: 'tag', branch: b.name, value: '' };
+    askDialog.value = { open: true, kind: 'tag', branch: b.name, value: '', extra: '' };
+    return;
+  }
+  if (cmd === 'branch-new') {
+    askDialog.value = { open: true, kind: 'branch', branch: b.name, value: '', extra: '' };
+    return;
+  }
+  if (cmd === 'push-force') {
+    const tracking = b.tracking ?? `origin/${b.name}`;
+    if (!branchOf(tracking)) {
+      ElMessage.warning(`${b.name} 没有远程跟踪分支`);
+      return;
+    }
+    ensureNode(b.name);
+    ensureNode(tracking);
+    pushBranchForce(b.name, tracking);
+    return;
+  }
+  if (cmd === 'rebase-onto') {
+    const head = headBranch.value;
+    if (!head) {
+      ElMessage.warning('仓库没有检出的本地分支');
+      return;
+    }
+    if (head.name === b.name) {
+      ElMessage.warning('不能把当前分支变基到自己');
+      return;
+    }
+    ensureNode(b.name);
+    ensureNode(head.name);
+    enqueueRebase(head.name, b.name);
+    return;
+  }
+  if (cmd === 'reset-hard') {
+    // 弹输入框而不是直接拿分支名：状态页能填 HEAD~2 / sha，画布也要能
+    askDialog.value = { open: true, kind: 'reset', branch: b.name, value: b.name, extra: '' };
     return;
   }
   if (cmd === 'delete') {
@@ -2592,6 +3078,7 @@ onBeforeUnmount(() => {
         <span class="cur-label">当前分支</span>
         <span class="cur-name mono">{{ headBranch?.name || '未打开仓库' }}</span>
         <span v-if="headBranch" class="cur-ahead">↑{{ headBranch.ahead }}</span>
+        <span v-if="headBranch && headBranch.behind" class="cur-behind">↓{{ headBranch.behind }}</span>
         <span v-if="headBranch && !headBranch.tracking" class="cur-untracked">无上游</span>
       </div>
       <span class="sep" />
@@ -2630,13 +3117,32 @@ onBeforeUnmount(() => {
         <GcIcon name="remote" :size="12" /><span class="btn-txt">Fetch</span>
       </el-button>
       <span v-if="remotes.length === 1" class="remote-tag mono">{{ remotes[0]!.name }}</span>
+      <span class="sep" />
+      <!-- 全仓 / 当前分支级操作：直接露在工具条上，和 Fetch 并排 -->
+      <el-button size="small" :disabled="!changedFiles.length" title="把「更改」里的文件全部暂存" @click="stageAll">
+        <span class="btn-txt">暂存全部</span>
+      </el-button>
+      <el-button
+        size="small"
+        :disabled="!stagedFiles.length"
+        title="把「暂存」里的文件全部取消暂存"
+        @click="unstageAll"
+      >
+        <span class="btn-txt">取消暂存</span>
+      </el-button>
+      <el-button size="small" title="硬重置到任意提交，执行前自动备份" @click="openResetDialog()">
+        <span class="btn-txt">硬重置</span>
+      </el-button>
+      <el-button size="small" title="清理未跟踪文件（git clean -fd）" @click="cleanUntracked">
+        <span class="btn-txt">清理未跟踪</span>
+      </el-button>
     </div>
 
     <!-- 冲突收尾横幅：工作区卡在 merge / rebase / cherry-pick 时才出现 -->
     <div v-if="operation !== 'none'" class="op-banner">
       <GcIcon name="shield" :size="12" />
       <b>{{ operationLabel }}</b>
-      <span>选边要在状态页三栏里做；这里只负责继续或中止。</span>
+      <span>选边由人自己在编辑器或合并页做；这里只负责继续或中止。</span>
       <span class="spacer" />
       <el-button size="small" @click="doAbort">中止</el-button>
       <el-button size="small" type="primary" @click="doContinue">完成收尾并继续</el-button>
@@ -2671,6 +3177,7 @@ onBeforeUnmount(() => {
               <span class="lane-name mono">{{ b.name }}</span>
               <span v-if="metaOf(b.name)?.isCurrent" class="head-chip">当前</span>
               <span v-if="b.ahead" class="ahead">↑{{ b.ahead }}</span>
+              <span v-if="b.behind" class="behind">↓{{ b.behind }}</span>
             </div>
           </div>
           <div v-if="!catalogGroups.length" class="log-empty">没有匹配的分支</div>
@@ -2684,11 +3191,39 @@ onBeforeUnmount(() => {
             <b>更改与暂存</b>
             <span class="muted">当前分支 {{ headBranch?.name || '—' }}</span>
           </div>
+
+          <!-- 冲突：核心层已把 conflicted 从 unstaged 排除，不单列就两处都看不到 -->
+          <template v-if="conflictedFiles.length">
+            <div class="zone-label danger">
+              <span>冲突（{{ conflictedFiles.length }}）</span>
+              <span class="zone-ctl"><span class="muted">在编辑器改完后拖到「暂存」标记已解决</span></span>
+            </div>
+            <div class="drop-zone ws-zone conflict-zone">
+              <div
+                v-for="f in conflictedFiles"
+                :key="'ws-x-' + f.path"
+                class="file-row conflict"
+                :class="{ picked: isPicked(f.path) }"
+                :data-file-path="f.path"
+                draggable="true"
+                @click="pickOnly(f.path)"
+                @dragstart="onDragStart($event, { kind: 'file', paths: [f.path], staged: false })"
+                @dragend="onDragEnd"
+              >
+                <span class="badge conflict">U</span>
+                <span class="f-path mono">{{ f.path }}</span>
+              </div>
+            </div>
+          </template>
+
           <div class="zone-label">
             <span>暂存</span>
             <span class="zone-ctl">
               <button class="pick-all" :disabled="!stagedFiles.length" @click="togglePickAll(true)">
                 {{ pickCountOf(true) && pickCountOf(true) === stagedFiles.length ? '取消全选' : '全选' }}
+              </button>
+              <button class="pick-all" :disabled="!stagedFiles.length" title="取消暂存全部" @click="unstageAll">
+                全部取消暂存
               </button>
               <span class="muted">{{ stagedFiles.length }}</span>
             </span>
@@ -2710,7 +3245,9 @@ onBeforeUnmount(() => {
               :class="{ picked: isPicked(f.path) }"
               :data-file-path="f.path"
               draggable="true"
+              :title="`${f.path}（双击看差异）`"
               @click="pickOnly(f.path)"
+              @dblclick.stop="showFileDiff(f.path, true)"
               @dragstart="onDragStart($event, { kind: 'file', ...filesToDrag(f.path, true) })"
               @dragend="onDragEnd"
             >
@@ -2727,6 +3264,9 @@ onBeforeUnmount(() => {
             <span class="zone-ctl">
               <button class="pick-all" :disabled="!changedFiles.length" @click="togglePickAll(false)">
                 {{ pickCountOf(false) && pickCountOf(false) === changedFiles.length ? '取消全选' : '全选' }}
+              </button>
+              <button class="pick-all" :disabled="!changedFiles.length" title="暂存全部" @click="stageAll">
+                全部暂存
               </button>
               <span class="muted">{{ changedFiles.length }}</span>
             </span>
@@ -2748,7 +3288,9 @@ onBeforeUnmount(() => {
               :class="{ picked: isPicked(f.path) }"
               :data-file-path="f.path"
               draggable="true"
+              :title="`${f.path}（双击看差异）`"
               @click="pickOnly(f.path)"
+              @dblclick.stop="showFileDiff(f.path, false)"
               @dragstart="onDragStart($event, { kind: 'file', ...filesToDrag(f.path, false) })"
               @dragend="onDragEnd"
             >
@@ -2784,12 +3326,181 @@ onBeforeUnmount(() => {
                 class="commit-input"
               />
               <div class="work-actions">
-                <el-button size="small" type="primary" :disabled="!stagedFiles.length" @click="doCommit">
-                  提交 {{ stagedFiles.length ? `(${stagedFiles.length})` : '' }}
+                <el-button
+                  size="small"
+                  type="primary"
+                  :disabled="!stagedFiles.length"
+                  :title="
+                    pickCountOf(true)
+                      ? `只提交勾选的 ${pickCountOf(true)} 个已暂存文件`
+                      : '提交整个暂存区'
+                  "
+                  @click="doCommit"
+                >
+                  提交 {{ stagedFiles.length ? `(${pickCountOf(true) || stagedFiles.length})` : '' }}
                 </el-button>
                 <el-button size="small" :disabled="!files.length" @click="doStash">Stash</el-button>
               </div>
+              <p v-if="pickCountOf(true)" class="pick-hint">
+                已勾选 {{ pickCountOf(true) }} 个暂存文件，提交只包含它们。
+              </p>
             </template>
+          </section>
+
+          <!-- 差异 / 记录 / 历史：取代状态页右栏，状态页废弃后这些是唯一入口 -->
+          <section class="records gc-card">
+            <div class="rec-tabs">
+              <button
+                v-for="t in [
+                  { key: 'diff', label: '差异' },
+                  { key: 'records', label: '记录' },
+                  { key: 'history', label: '历史' }
+                ]"
+                :key="t.key"
+                class="rec-tab"
+                :class="{ on: sideTab === t.key }"
+                @click="sideTab = t.key as typeof sideTab"
+              >
+                {{ t.label }}
+              </button>
+            </div>
+
+            <!-- 差异 -->
+            <div v-if="sideTab === 'diff'" class="rec-body">
+              <div v-if="!diffState.title" class="panel-empty">
+                双击「暂存」或「更改」里的文件看差异；点「历史」里的提交也能看。
+              </div>
+              <template v-else>
+                <div class="diff-head">
+                  <span class="mono ellipsis" :title="diffState.title">{{ diffState.title }}</span>
+                  <span v-if="diffState.insertions" class="diff-add">+{{ diffState.insertions }}</span>
+                  <span v-if="diffState.deletions" class="diff-del">-{{ diffState.deletions }}</span>
+                </div>
+                <p v-if="diffState.loading" class="panel-empty">读取中…</p>
+                <template v-else-if="diffState.patch">
+                  <!-- 真 diff 交给 DiffViewer（行号 / 增删着色 / 折叠）；预演结果和报错是纯文本 -->
+                  <DiffViewer v-if="!diffState.plain" :patch="diffState.patch" class="diff-viewer" />
+                  <pre v-else class="diff-body mono">{{ diffState.patch }}</pre>
+                </template>
+                <p v-else class="panel-empty">无差异</p>
+              </template>
+            </div>
+
+            <!-- 记录：stash / 备份 / worktree / reflog -->
+            <div v-else-if="sideTab === 'records'" class="rec-body">
+              <div class="rec-tabs sub">
+                <button
+                  v-for="t in [
+                    { key: 'stash', label: `Stash ${stashes.length}` },
+                    { key: 'worktree', label: `Worktree ${worktrees.length}` },
+                    { key: 'backup', label: `备份 ${backups.branches.length + backups.stashes.length}` },
+                    { key: 'reflog', label: `Reflog ${reflog.length}` }
+                  ]"
+                  :key="t.key"
+                  class="rec-tab"
+                  :class="{ on: recordTab === t.key }"
+                  @click="recordTab = t.key as typeof recordTab"
+                >
+                  {{ t.label }}
+                </button>
+              </div>
+
+              <template v-if="recordTab === 'stash'">
+                <p v-if="!stashes.length" class="panel-empty">没有 stash 记录</p>
+                <div v-for="s in stashes" :key="s.ref" class="rec-row">
+                  <span class="rec-main">
+                    <span class="mono rec-ref">{{ s.ref }}</span>
+                    <span class="rec-msg ellipsis" :title="s.message">{{ s.message.split('\n')[0] || '（无说明）' }}</span>
+                  </span>
+                  <span class="rec-acts">
+                    <button class="rec-btn" @click="showStashDiff(s)">差异</button>
+                    <button class="rec-btn" @click="applyStash(s)">应用</button>
+                    <button class="rec-btn" @click="popStash(s)">弹出</button>
+                    <button class="rec-btn danger" @click="dropStash(s)">删除</button>
+                  </span>
+                </div>
+              </template>
+
+              <template v-else-if="recordTab === 'worktree'">
+                <div class="rec-top">
+                  <span class="muted">{{ worktrees.length }} 个</span>
+                  <button class="rec-btn" @click="openAddWorktree">添加 worktree</button>
+                </div>
+                <p v-if="!worktrees.length" class="panel-empty">没有 worktree 记录</p>
+                <div v-for="w in worktrees" :key="w.path" class="rec-row">
+                  <span class="rec-main">
+                    <span class="rec-msg ellipsis mono" :title="w.path">{{ w.path }}</span>
+                    <span v-if="w.head" class="mono rec-ref">{{ w.head.slice(0, 7) }}</span>
+                  </span>
+                  <span class="rec-acts">
+                    <button v-if="!w.isMain" class="rec-btn danger" @click="removeWorktree(w)">移除</button>
+                  </span>
+                </div>
+              </template>
+
+              <template v-else-if="recordTab === 'backup'">
+                <p v-if="!backups.branches.length && !backups.stashes.length" class="panel-empty">
+                  高危操作前会自动建 backup/pre-op-* 分支；工作区不干净时还会 stash
+                </p>
+                <div v-for="b in backups.branches" :key="'b-' + b" class="rec-row">
+                  <span class="rec-main">
+                    <span class="mono rec-ref">{{ b }}</span>
+                    <span class="rec-msg">检出不会把工作区恢复成操作前</span>
+                  </span>
+                  <span class="rec-acts">
+                    <button class="rec-btn" @click="checkoutFromRecord(b)">检出</button>
+                  </span>
+                </div>
+                <div v-for="s in backups.stashes" :key="'s-' + s" class="rec-row">
+                  <span class="rec-main">
+                    <span class="mono rec-ref">{{ s }}</span>
+                    <span class="rec-msg">应用不会重置当前分支</span>
+                  </span>
+                  <span class="rec-acts">
+                    <button class="rec-btn" @click="applyBackupStash(s)">应用</button>
+                  </span>
+                </div>
+              </template>
+
+              <template v-else>
+                <p v-if="!reflog.length" class="panel-empty">没有 reflog 记录</p>
+                <div v-for="e in reflog" :key="e.selector + e.hash" class="rec-row">
+                  <span class="rec-main">
+                    <span class="mono rec-ref">{{ e.hash.slice(0, 7) }}</span>
+                    <span class="rec-msg ellipsis" :title="e.message">
+                      {{ e.selector }} · {{ e.message.split('\n')[0] }}
+                    </span>
+                  </span>
+                  <span class="rec-acts">
+                    <button class="rec-btn" @click="checkoutFromRecord(e.hash)">检出</button>
+                  </span>
+                </div>
+              </template>
+            </div>
+
+            <!-- 历史 -->
+            <div v-else class="rec-body">
+              <div class="rec-top">
+                <span class="muted">最近 {{ commitLog.length }} 条</span>
+                <button class="rec-btn" @click="loadCommitLog">刷新</button>
+              </div>
+              <p v-if="!commitLog.length" class="panel-empty">没有提交</p>
+              <div
+                v-for="c in commitLog"
+                :key="c.hash"
+                class="rec-row clickable"
+                role="button"
+                tabindex="0"
+                :title="`${c.hash}（点击看差异）`"
+                @click="showCommitDiff(c.hash)"
+                @keydown.enter="showCommitDiff(c.hash)"
+              >
+                <span class="rec-main">
+                  <span class="mono rec-ref">{{ c.shortHash || c.hash.slice(0, 7) }}</span>
+                  <span class="rec-msg ellipsis">{{ c.subject || c.message.split('\n')[0] }}</span>
+                </span>
+              </div>
+            </div>
           </section>
         </aside>
       </template>
@@ -2893,9 +3604,19 @@ onBeforeUnmount(() => {
                 <GcIcon :name="branchOf(n.key)?.remote ? 'remote' : 'branch'" :size="12" class="lane-ico" />
                 <span class="lane-name mono">{{ n.key }}</span>
                 <span v-if="branchOf(n.key)?.ahead" class="ahead">↑{{ branchOf(n.key)?.ahead }}</span>
+                <span v-if="branchOf(n.key)?.behind" class="behind">↓{{ branchOf(n.key)?.behind }}</span>
                 <span v-if="metaOf(n.key)?.isCurrent" class="cur-tag">当前</span>
                 <span v-if="receivedLabel(n.key)" class="op-flag">{{ receivedLabel(n.key) }}</span>
                 <span v-if="queuedCountOf(n.key)" class="pending-flag">+{{ queuedCountOf(n.key) }} 待执行</span>
+                <button
+                  v-if="!branchOf(n.key)?.remote"
+                  class="node-preview"
+                  title="预演：把这条分支合并进当前分支（只读，不改仓库）"
+                  @pointerdown.stop
+                  @click.stop="previewMergeInto(n.key)"
+                >
+                  预演
+                </button>
                 <button class="node-x" title="移出画布" @click.stop="removeNode(n.key)">×</button>
               </header>
               <div v-if="tagsOf(n.key).length" class="node-tags">
@@ -2906,8 +3627,9 @@ onBeforeUnmount(() => {
                   v-for="c in commitsOf(n.key)"
                   :key="c.sha"
                   class="commit-row"
-                  :title="`${c.sha} ${c.subject}`"
+                  :title="`${c.sha} ${c.subject}（双击看差异）`"
                   @pointerdown.stop="beginLink($event, n.key, c)"
+                  @dblclick.stop="showCommitDiff(c.sha)"
                   @click.stop
                 >
                   <span class="dot" />
@@ -2952,10 +3674,14 @@ onBeforeUnmount(() => {
             <div v-if="!nodes.length" class="canvas-empty">
               <GcIcon name="drag" :size="18" />
               <b>从左侧把分支拖进来</b>
+              <span class="canvas-empty-tip">
+                本地→本地 = 合并（按住 Shift 起线 = 变基）；本地→远程 = 推送；远程→本地 = 拉取；提交行拖过去 = 拣选
+              </span>
             </div>
 
             <div v-if="pendingLink()" class="stage-hint">
-              已拿起 {{ link?.from }} 的线 · 点一张卡片接上 · 点空白处取消
+              {{ link?.rebase ? `已拿起 ${link?.from} 的变基线（重写它）` : `已拿起 ${link?.from} 的线` }} ·
+              点一张卡片接上 · 点空白处取消
             </div>
           </div>
         </section>
@@ -2990,7 +3716,7 @@ onBeforeUnmount(() => {
                   <span class="q-body">
                     <span class="q-label">
                       <b>{{ q.label }}</b>
-                      <span v-if="!q.direct" class="mono">{{ q.from }} → {{ q.to }}</span>
+                      <span class="mono">{{ q.from }} → {{ q.to }}</span>
                     </span>
                     <span v-for="(st, si) in q.steps ?? []" :key="si" class="q-cmd mono">
                       {{ si + 1 }}. {{ st.command }}
@@ -3056,8 +3782,7 @@ onBeforeUnmount(() => {
               </div>
 
               <p class="scope-note">
-                这里只记录画布上执行过的操作。画布只做跨分支关系：合并 / 推送 / 拉取 /
-                拣选；工作区的暂存、抓取，以及检出、删除、标签等分支级操作不在这里。
+                这里只放跨分支的连线（合并 / 变基 / 推送 / 拉取 / 拣选）。检出、删除、打标签、强制推送、硬重置、清理这些分支级操作是立即执行的，走左栏右键或顶部「更多」，不进这个队列。
               </p>
 
               <!-- 队列构成统计；队列空时整块隐藏 -->
@@ -3101,21 +3826,34 @@ onBeforeUnmount(() => {
         <template v-if="metaOf(catMenuFor)?.isCurrent">
           <li @click="onCatMenu('pull')">拉取<span class="menu-cmd mono">pull</span></li>
           <li @click="onCatMenu('push')">推送<span class="menu-cmd mono">push</span></li>
+          <li class="danger" @click="onCatMenu('push-force')">
+            强制推送<span class="menu-cmd mono">push --force-with-lease</span>
+          </li>
           <li @click="onCatMenu('fetch')">抓取<span class="menu-cmd mono">fetch --prune</span></li>
+          <li @click="onCatMenu('tag')">打标签…<span class="menu-cmd mono">tag</span></li>
         </template>
         <template v-else-if="branchOf(catMenuFor)?.remote">
           <li @click="onCatMenu('checkout-as')">检出为本地分支<span class="menu-cmd mono">switch -c</span></li>
           <li @click="onCatMenu('merge')">合并到当前分支<span class="menu-cmd mono">merge</span></li>
           <li @click="onCatMenu('fetch')">抓取<span class="menu-cmd mono">fetch --prune</span></li>
           <li @click="onCatMenu('pull')">拉取到本地分支<span class="menu-cmd mono">pull</span></li>
+          <li @click="onCatMenu('tag')">打标签…<span class="menu-cmd mono">tag</span></li>
         </template>
         <template v-else>
           <li @click="onCatMenu('checkout')">检出（设为当前）<span class="menu-cmd mono">switch</span></li>
           <li @click="onCatMenu('merge')">合并到当前分支<span class="menu-cmd mono">merge</span></li>
+          <li @click="onCatMenu('rebase-onto')">把当前分支变基到它<span class="menu-cmd mono">rebase</span></li>
           <li @click="onCatMenu('push')">推送<span class="menu-cmd mono">push</span></li>
+          <li class="danger" @click="onCatMenu('push-force')">
+            强制推送<span class="menu-cmd mono">push --force-with-lease</span>
+          </li>
           <li @click="onCatMenu('pull')">拉取<span class="menu-cmd mono">pull</span></li>
           <li @click="onCatMenu('fetch')">抓取<span class="menu-cmd mono">fetch --prune</span></li>
           <li @click="onCatMenu('tag')">打标签…<span class="menu-cmd mono">tag</span></li>
+          <li @click="onCatMenu('branch-new')">从这里新建分支…<span class="menu-cmd mono">switch -c</span></li>
+          <li class="danger" @click="onCatMenu('reset-hard')">
+            硬重置…<span class="menu-cmd mono">reset --hard</span>
+          </li>
           <li class="danger" @click="onCatMenu('delete')">删除<span class="menu-cmd mono">branch -d</span></li>
           <li class="danger" @click="onCatMenu('delete-force')">
             强制删除<span class="menu-cmd mono">branch -D</span>
@@ -3124,19 +3862,39 @@ onBeforeUnmount(() => {
       </ul>
     </Teleport>
 
-    <!-- 新建分支 / 打标签的输入 -->
-    <el-dialog
-      v-model="askDialog.open"
-      :title="askDialog.kind === 'tag' ? `在 ${askDialog.branch} 上打标签` : `从 ${askDialog.branch} 新建分支`"
-      width="380px"
-      append-to-body
-    >
-      <el-input
-        v-model="askDialog.value"
-        size="default"
-        :placeholder="askDialog.kind === 'tag' ? '标签名，如 v1.0.0' : '新分支名，如 feature/x'"
-        @keyup.enter="confirmAsk"
-      />
+    <!-- 新建分支 / 打标签 / 添加 worktree / 硬重置 的输入 -->
+    <el-dialog v-model="askDialog.open" :title="askTitle" width="420px" append-to-body>
+      <div class="ask-body">
+        <el-input
+          v-model="askDialog.value"
+          size="default"
+          :placeholder="askPlaceholder"
+          @keyup.enter="confirmAsk"
+        />
+        <el-input
+          v-if="askDialog.kind === 'tag'"
+          v-model="askDialog.extra"
+          size="default"
+          placeholder="附注消息（可空；填了就是 annotated tag）"
+          class="ask-extra"
+        />
+        <el-input
+          v-if="askDialog.kind === 'worktree'"
+          v-model="askDialog.extra"
+          size="default"
+          placeholder="检出起点（可空，缺省 HEAD）"
+          class="ask-extra"
+        />
+        <p v-if="askDialog.kind === 'reset'" class="ask-warn">
+          硬重置会丢弃工作区与暂存区的改动，执行前会自动建 backup/pre-op-* 备份分支。可填分支名、<code
+            class="mono"
+            >HEAD~2</code
+          >、<code class="mono">origin/main</code> 或任意提交 sha。
+        </p>
+        <p v-if="askDialog.kind === 'worktree'" class="ask-warn">
+          路径必须是绝对路径，且不能落在主工作区内。
+        </p>
+      </div>
       <template #footer>
         <el-button size="small" @click="askDialog.open = false">取消</el-button>
         <el-button size="small" type="primary" @click="confirmAsk">确定</el-button>
@@ -3203,7 +3961,13 @@ onBeforeUnmount(() => {
   border-radius: 6px;
   background: var(--gc-card);
   min-height: 40px;
-  overflow: hidden;
+  /* 按钮变多后窄屏会挤：允许换行，不裁掉 */
+  flex-wrap: wrap;
+  row-gap: 4px;
+}
+/* 顶栏这排按钮不要撑得太开 */
+.quick :deep(.el-button + .el-button) {
+  margin-left: 0;
 }
 .cur {
   display: flex;
@@ -3319,6 +4083,17 @@ onBeforeUnmount(() => {
   color: var(--gc-amber);
   flex: none;
 }
+/* 落后上游：紧跟在 ↑ 后面，不要再吃 auto 边距 */
+.behind {
+  margin-left: 3px;
+  font-size: var(--gc-fs-micro);
+  color: var(--gc-text-3);
+  flex: none;
+}
+.cur-behind {
+  font-size: var(--gc-fs-meta);
+  color: var(--gc-text-3);
+}
 
 /* 画布 */
 .canvas {
@@ -3414,6 +4189,11 @@ onBeforeUnmount(() => {
 .edge.cherry_pick {
   stroke: var(--gc-amber);
 }
+/* 变基：会重写 from 的历史，用红色与其余四种区分 */
+.edge.rebase {
+  stroke: var(--gc-red);
+  stroke-dasharray: 6 3;
+}
 .edge-link {
   fill: none;
   stroke: var(--gc-accent);
@@ -3483,6 +4263,11 @@ onBeforeUnmount(() => {
   color: var(--gc-amber);
   border-color: var(--gc-amber-weak);
   background: var(--gc-amber-weak);
+}
+.edge-label.rebase {
+  color: var(--gc-red);
+  border-color: var(--gc-red-weak);
+  background: var(--gc-red-weak);
 }
 
 /* 卡片 */
@@ -3565,6 +4350,22 @@ onBeforeUnmount(() => {
 .node-x:hover {
   color: var(--gc-red);
   background: var(--gc-red-weak);
+}
+/* 卡片上的「预演」：只读 merge-tree 预演，不改仓库 */
+.node-preview {
+  border: 0;
+  background: transparent;
+  color: var(--gc-text-3);
+  cursor: pointer;
+  font-size: var(--gc-fs-micro);
+  line-height: 1;
+  padding: 1px 4px;
+  border-radius: 3px;
+  flex: none;
+}
+.node-preview:hover {
+  color: var(--gc-accent-text);
+  background: var(--gc-accent-weak);
 }
 /* 卡片上的「+n 待执行」：队列里还有几条与它相关的操作没跑 */
 .pending-flag {
@@ -3808,6 +4609,13 @@ onBeforeUnmount(() => {
 .canvas-empty b {
   color: var(--gc-text-2);
   font-size: var(--gc-fs-body);
+}
+.canvas-empty-tip {
+  max-width: 320px;
+  text-align: center;
+  color: var(--gc-text-3);
+  font-size: var(--gc-fs-micro);
+  line-height: 1.6;
 }
 
 /* 右栏 */
@@ -4236,6 +5044,194 @@ onBeforeUnmount(() => {
 .badge.new {
   color: var(--gc-accent-text);
   background: var(--gc-accent-weak);
+}
+
+/* 冲突分区：核心层已把 conflicted 从 unstaged 排除，这里必须单列 */
+.zone-label.danger {
+  color: var(--gc-red);
+}
+.conflict-zone {
+  flex: none;
+  max-height: 132px;
+}
+.file-row.conflict {
+  border-color: var(--gc-red-weak);
+  background: color-mix(in srgb, var(--gc-red) 8%, var(--gc-overlay));
+}
+.badge.conflict {
+  color: var(--gc-red);
+  background: var(--gc-red-weak);
+}
+
+/* 右栏「差异 / 记录 / 历史」：取代状态页右栏 */
+.records {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: var(--gc-s2);
+  border: 1px solid var(--gc-line);
+  border-radius: var(--gc-radius);
+  background: var(--gc-card);
+}
+.rec-tabs {
+  flex: none;
+  display: flex;
+  gap: 4px;
+}
+.rec-tabs.sub {
+  margin-bottom: 2px;
+  flex-wrap: wrap;
+}
+.rec-tab {
+  border: 1px solid var(--gc-line);
+  background: transparent;
+  color: var(--gc-text-3);
+  font: inherit;
+  font-size: var(--gc-fs-micro);
+  padding: 2px 8px;
+  border-radius: 4px;
+  cursor: pointer;
+  line-height: 16px;
+}
+.rec-tab:hover {
+  color: var(--gc-text);
+}
+.rec-tab.on {
+  color: var(--gc-accent-text);
+  border-color: var(--gc-accent-weak);
+  background: var(--gc-accent-weak);
+}
+.rec-body {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.rec-top {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 2px 0 4px;
+  font-size: var(--gc-fs-micro);
+}
+.rec-row {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 4px;
+  border-radius: 4px;
+  font-size: var(--gc-fs-meta);
+}
+.rec-row:hover {
+  background: var(--gc-overlay);
+}
+.rec-row.clickable {
+  cursor: pointer;
+}
+.rec-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+}
+.rec-ref {
+  flex: none;
+  font-size: var(--gc-fs-micro);
+  color: var(--gc-accent-text);
+}
+.rec-msg {
+  flex: 1;
+  min-width: 0;
+  color: var(--gc-text-2);
+  font-size: var(--gc-fs-micro);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.rec-acts {
+  flex: none;
+  display: flex;
+  gap: 2px;
+}
+.rec-btn {
+  border: 0;
+  background: transparent;
+  color: var(--gc-text-3);
+  font: inherit;
+  font-size: var(--gc-fs-micro);
+  padding: 1px 5px;
+  border-radius: 3px;
+  cursor: pointer;
+  line-height: 15px;
+}
+.rec-btn:hover {
+  color: var(--gc-text);
+  background: var(--gc-overlay);
+}
+.rec-btn.danger:hover {
+  color: var(--gc-red);
+  background: var(--gc-red-weak);
+}
+.diff-head {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 0 4px;
+  font-size: var(--gc-fs-micro);
+  color: var(--gc-text-2);
+}
+.diff-add {
+  color: var(--gc-green);
+  flex: none;
+}
+.diff-del {
+  color: var(--gc-red);
+  flex: none;
+}
+.diff-body {
+  flex: 1;
+  min-height: 0;
+  margin: 0;
+  overflow: auto;
+  font-size: var(--gc-fs-micro);
+  line-height: var(--gc-lh-row);
+  color: var(--gc-text-2);
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+/* DiffViewer 自带滚动区，这里只让它撑满剩余高度 */
+.diff-viewer {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+}
+.ellipsis {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ask-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.ask-extra {
+  margin-top: 2px;
+}
+.ask-warn {
+  margin: 0;
+  font-size: var(--gc-fs-micro);
+  color: var(--gc-text-3);
+  line-height: 1.5;
 }
 .log {
   flex: 1;

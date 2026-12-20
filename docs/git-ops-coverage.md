@@ -1,131 +1,122 @@
 # 三个页面 git 操作覆盖对比
 
-> 对照源码逐个核对，判断依据是页面里真实调用的工具名，不是界面文案。
-> 日期：2026-12-10
+> 判断依据是页面源码里真实调用的工具名，不是界面文案。
+> 日期：2026-12-20（上一版 2026-12-10，数字已失真，本版重核）
 
-## 总览
+## 前提：画布要取代状态页
 
-| 页面                | 涉及操作数 | 定位                         |
-| ------------------- | ---------- | ---------------------------- |
-| 工作台 `/dashboard` | 3          | 仓库管理 + 批量 Fetch / 克隆 |
-| 状态页 `/status`    | 30         | 当前分支的全功能操作台       |
-| 画布 `/drag`        | 19         | 跨分支批量编排               |
+状态页后期会废弃，所以判据不是「画布上画得出连线吗」，而是「状态页删掉之后，这个能力还有入口吗」。按这个判据，**没有一项可以真正不补**，只是落点形态不同（连线 / 右键菜单 / 右栏记录 / 工作区模式）。
 
-画布相对状态页，缺 15 项。画布功能上是状态页的子集，差异只在交互方式（单步执行 vs 入队批量），不在能力范围。
+## 汇总
 
-## 画布已覆盖（19 项）
+| 口径             | 数量 | 备注                                                     |
+| ---------------- | ---- | -------------------------------------------------------- |
+| UI 可触发写工具  | 31   | 状态页 29 + 合并页独占 2                                 |
+| 画布已覆盖       | 30   | 只剩合并页独占的 2 项不在画布                            |
+| 画布独有         | 1    | `into` 参数可落非 HEAD 分支（详见文末）                  |
 
-**分支与远程（10）**
+图例：`有` = 该页可触发；`无` = 该页没有入口；`—` = 不适用。
 
-`checkout` `branch_create` `branch_delete` `branch_delete_force` `merge` `pull` `push` `fetch` `cherry_pick` `tag_create`
+## 一、写操作全表
 
-**工作区（4）**
+| 工具                       | 工作台 | 状态页 | 画布 | 画布落点                              |
+| -------------------------- | ------ | ------ | ---- | ------------------------------------- |
+| `git_checkout`             | —      | 有     | 有   | 左栏右键「检出」                      |
+| `git_branch_create`        | —      | 有     | 有   | 左栏右键「从这里新建分支…」            |
+| `git_branch_delete`        | —      | 有     | 有   | 左栏右键「删除」                      |
+| `git_branch_delete_force`  | —      | 有     | 有   | 左栏右键「强制删除」                  |
+| `git_merge`                | —      | 有     | 有   | 本地卡 → 本地卡连线                   |
+| `git_pull`                 | —      | 有     | 有   | 远程卡 → 本地卡连线                   |
+| `git_push`                 | —      | 有     | 有   | 本地卡 → 远程卡连线                   |
+| `git_push_force`           | —      | 有     | 有   | 左栏右键「强制推送」                  |
+| `git_fetch`                | 有     | 有     | 有   | 工具条 Fetch / 左栏右键「抓取」        |
+| `git_cherry_pick`          | —      | 有     | 有   | 提交行 → 本地卡连线                   |
+| `git_tag_create`           | —      | 有     | 有   | 左栏右键「打标签…」（支持附注）        |
+| `git_rebase`               | —      | 有     | 有   | Shift + 连线 / 左栏右键「变基到它」    |
+| `git_add`                  | —      | 有     | 有   | 文件拖到「暂存」/「全部暂存」          |
+| `git_unstage`              | —      | 有     | 有   | 文件拖回「更改」/「全部取消暂存」      |
+| `git_commit`               | —      | 有     | 有   | 工作区模式右栏提交框                  |
+| `git_stash`                | —      | 有     | 有   | 工作区模式右栏 Stash（支持勾选部分）   |
+| `git_reset_hard`           | —      | 有     | 有   | 左栏右键「硬重置到它」                |
+| `git_clean`                | —      | 有     | 有   | 当前分支右键「清理未跟踪」            |
+| `git_stash_apply`          | —      | 有     | 有   | 右栏「记录」→ stash → 应用            |
+| `git_stash_pop`            | —      | 有     | 有   | 右栏「记录」→ stash → 弹出            |
+| `git_stash_drop`           | —      | 有     | 有   | 右栏「记录」→ stash → 删除            |
+| `git_merge_continue`       | —      | 有     | 有   | 冲突横幅「完成收尾并继续」            |
+| `git_merge_abort`          | —      | 有     | 有   | 冲突横幅「中止」                      |
+| `git_rebase_continue`      | —      | 有     | 有   | 冲突横幅「完成收尾并继续」            |
+| `git_rebase_abort`         | —      | 有     | 有   | 冲突横幅「中止」                      |
+| `git_cherry_pick_continue` | —      | 有     | 有   | 冲突横幅「完成收尾并继续」            |
+| `git_cherry_pick_abort`    | —      | 有     | 有   | 冲突横幅「中止」                      |
+| `git_worktree_add`         | —      | 有     | 有   | 右栏「记录」→ worktree → 添加         |
+| `git_worktree_remove`      | —      | 有     | 有   | 右栏「记录」→ worktree → 移除         |
+| `git_apply_resolve`        | —      | 无     | 无   | 合并页独占，画布不选边                |
+| `git_mr_create`            | —      | 无     | 无   | 合并页独占                            |
 
-`add` `unstage` `commit` `stash`
+工作台只有全仓级三件事：克隆（`startClone`）、批量抓取、单仓抓取（后两者走 `startJob('fetch')`），不做任何分支级 / 工作区级写操作。
 
-**冲突收尾（6）**
+## 二、只读能力对照
 
-`merge_continue` `merge_abort` `rebase_continue` `rebase_abort` `cherry_pick_continue` `cherry_pick_abort`
+| 能力            | 状态页 | 画布 | 画布落点                                              |
+| --------------- | ------ | ---- | ----------------------------------------------------- |
+| 冲突文件列表    | 有     | 有   | 工作区模式中列「冲突」分区，可拖到「暂存」标记已解决   |
+| 落后上游 behind | 有     | 有   | 工具条当前分支、左栏行尾、卡片头部 `↓n`               |
+| 文件差异 diff   | 有     | 有   | 右栏「差异」Tab；双击文件行                            |
+| 提交详情 show   | 有     | 有   | 右栏「历史」Tab 点提交 / 双击卡片提交行               |
+| 合并预演        | 有     | 有   | 卡片头部「预演」按钮（只读 merge-tree，不改仓库）      |
+| 提交历史列表    | 有     | 有   | 右栏「历史」Tab（最近 50 条，可刷新）                  |
+| 分支图          | 有     | 部分 | 保持现状：画布卡片已表达分支关系，不画 DAG            |
+| stash 列表      | 有     | 有   | 右栏「记录」→ stash（含差异 / 应用 / 弹出 / 删除）     |
+| worktree 列表   | 有     | 有   | 右栏「记录」→ worktree（含添加 / 移除）                |
+| 备份列表        | 有     | 有   | 右栏「记录」→ 备份（可检出）                          |
+| reflog          | 有     | 有   | 右栏「记录」→ reflog（可检出）                        |
+| MR 准备信息     | 有     | 无   | 不补，合并页负责                                      |
 
-## 画布缺的（15 项）
+## 三、画布独有
 
-### 高风险（4）
+`git_merge` / `git_pull` / `git_cherry_pick` / `git_rebase` 的 `into` 参数：可落在**非 HEAD 分支**——核心层在独立 worktree 里检出目标分支执行，主工作区全程不切分支。状态页只能作用于当前分支。
 
-| 操作         | 状态页 | 画布 | 说明                             |
-| ------------ | ------ | ---- | -------------------------------- |
-| `push_force` | 有     | 无   | 强制推送，远程被拒绝时只能换页面 |
-| `reset_hard` | 有     | 无   | 硬重置，需备份确认               |
-| `clean`      | 有     | 无   | 清理未跟踪文件                   |
-| `rebase`     | 有     | 无   | 只能收尾，不能发起               |
+**注意 rebase 方向与另外三种相反**：merge / pull / cherry-pick 改的是 `into`（合入目标），rebase 改的是 `into` 自己（被变基的那条分支）。所以连线上 `from` 是被重写的那一侧，用红色虚线区分。
 
-`rebase` 是唯一「有半截能力」的地方：画布有 `rebase_continue` / `rebase_abort`，却没有发起入口，等于只能收拾别处发起的变基。
+## 四、明确不做
 
-### Stash 家族（4）
+- 三栏选边：由用户自己解决冲突，画布只提示「已回滚，去合并页或编辑器处理」
+- MR 开单 / 落盘：留在合并页
+- 工作台 job 类：克隆 / 批量抓取 / 取消 / 排序
+- 分支 DAG 图：画布卡片已表达分支关系
 
-| 操作          | 状态页     | 画布 | 说明                  |
-| ------------- | ---------- | ---- | --------------------- |
-| `stash_apply` | 有         | 无   | 应用某条 stash 并保留 |
-| `stash_pop`   | 有         | 无   | 恢复并删除该条        |
-| `stash_drop`  | 有         | 无   | 丢弃某条 stash        |
-| `stash_show`  | 有（只读） | 无   | 查看某条 stash 差异   |
+## 五、页面结构
 
-画布只能整仓 `stash` 走，没法对某一条做后续处理，因为页面上没有 stash 列表。
+整页两个模式，由工具条上的切换控制：
 
-### Worktree（2）
+| 模式     | 中列                                   | 右栏                                        |
+| -------- | -------------------------------------- | ------------------------------------------- |
+| 工作区   | 冲突 / 暂存 / 更改 三区，文件换区       | 提交 / Stash + 「差异 / 记录 / 历史」三 Tab  |
+| 画布     | 卡片 + 连线（合并 / 变基 / 推送 / 拉取 / 拣选） | 操作流：待执行队列 + 已执行记录        |
 
-| 操作              | 状态页 | 画布 |
-| ----------------- | ------ | ---- |
-| `worktree_add`    | 有     | 无   |
-| `worktree_remove` | 有     | 无   |
+**分支级一元操作立即执行，不进画布队列。** 按作用对象分两处：
 
-### 其它页面独占（5）
+| 位置         | 放什么                                                                     |
+| ------------ | -------------------------------------------------------------------------- |
+| 左栏右键     | 需要指定某条分支的：检出 / 检出为本地分支 / 合并到当前分支 / 变基到它 / 推送 / 强制推送 / 拉取 / 抓取 / 打标签 / 从这里新建分支 / 硬重置 / 删除 / 强制删除 |
+| 顶部「更多」 | 作用于当前分支或全仓的：暂存全部 / 取消暂存全部 / 在当前分支打标签 / 硬重置 / 清理未跟踪 / 强制推送当前分支 / 刷新 |
 
-| 操作            | 所在页 | 说明                        |
-| --------------- | ------ | --------------------------- |
-| `clone`         | 工作台 | 后台 job，不是 `git_*` 工具 |
-| `fetch`（批量） | 工作台 | 起一个 job 抓多个仓库       |
-| `mr_create`     | 合并页 | 开 MR 链路                  |
-| `apply_resolve` | 合并页 | 落盘解决                    |
-| `job_cancel`    | 任务页 | 取消后台任务                |
+画布只负责**跨分支的二元关系**（merge / rebase / push / pull / cherry-pick 的连线），那条路才进操作流排队。
 
-## 工作台的全部操作（3 项）
+## 六、验收口径
 
-| 操作     | 实现                             | 说明                             |
-| -------- | -------------------------------- | -------------------------------- |
-| 克隆仓库 | `startClone`                     | 后台 job，`git clone --progress` |
-| 抓取全部 | `startJob('fetch', { repoIds })` | 一次抓多个仓库                   |
-| 抓取单仓 | `startJob('fetch', { repoId })`  | 卡片菜单触发                     |
-
-工作台不做任何分支级、工作区级操作，纯粹是仓库入口。
-
-## 状态页的全部操作（30 项）
-
-**分支（9）**：`checkout` `branch_create` `branch_delete` `branch_delete_force` `merge` `pull` `push` `push_force` `rebase`
-
-**工作区与提交（10）**：`add` `unstage` `commit` `stash` `stash_apply` `stash_pop` `stash_drop` `stash_show` `reset_hard` `clean`
-
-**拣选与标签（2）**：`cherry_pick` `tag_create`
-
-**冲突收尾（6）**：`merge_continue` `merge_abort` `rebase_continue` `rebase_abort` `cherry_pick_continue` `cherry_pick_abort`
-
-**Worktree（2）**：`worktree_add` `worktree_remove`
-
-**远程（1）**：`fetch`
-
-## 差异性质
-
-| 类别       | 数量 | 说明                                   |
-| ---------- | ---- | -------------------------------------- |
-| 画布独有   | 0    | 画布没有状态页做不到的操作             |
-| 状态页独有 | 15   | 见上                                   |
-| 两页都有   | 19   | 交互不同：状态页单步执行，画布入队批量 |
-
-## 取舍建议
-
-### 建议补进画布
-
-| 操作         | 理由                                         |
-| ------------ | -------------------------------------------- |
-| `rebase`     | 唯一半截能力，补上是 1 个菜单项的成本        |
-| `push_force` | 推送是画布主操作，不给强推会在远程拒绝时断链 |
-
-### 建议不补
-
-| 操作                                    | 理由                                                   |
-| --------------------------------------- | ------------------------------------------------------ |
-| `stash_apply` / `pop` / `drop` / `show` | 作用于当前分支工作区，不涉及分支关系，画布上画不出连线 |
-| `worktree_add` / `worktree_remove`      | 仓库级资源管理，与分支图无关                           |
-| `reset_hard` / `clean`                  | 高风险，需要备份分支确认，不适合进批量队列             |
-
-### 优先级低
-
-**选择性 stash**：目前画布只能整仓 stash 走，状态页支持传 `paths` 只 stash 部分文件。若工作区模式要长期用，可复用已有的 `pickedFiles` 补上。
+- 写操作项：能触发、有 dry-run 预览、取消不产生任何改动
+- 高风险四项（`push_force` / `reset_hard` / `clean` / `rebase`）：确认框有「是否备份分支」，执行后备份确实生成
+- 只读项：冲突文件数、`behind` 数与 `git status` / `git branch -vv` 一致
+- 等价验收：打开状态页与画布工作区模式，同一仓库下逐项对照，画布不能少任何一项
+- 边界态：后端离线 / 无仓 / 仓丢失 / 工作区卡在 merge 或 rebase / 分支已被别的 worktree 检出
 
 ## 附录：判断依据
 
-- 工具全集：`packages/core/src/permissions.ts`
+- 工具全集：`packages/core/src/capabilities/schemas.ts`、`packages/core/src/capabilities/git/*.ts`
 - 工作台：`packages/web/src/views/ReposView.vue`
-- 状态页：`packages/web/src/views/StatusView.vue`
-- 画布：`packages/web/src/views/DragBoardView.vue`
+- 状态页：`packages/web/src/views/StatusView.vue`、`packages/web/src/components/CommitHistory.vue`
+- 画布：`packages/web/src/views/DragBoardView.vue`（`api.runTool` 与 `enqueueDirect` 的调用点；只读部分看 `readSnapshot`）
+- 合并页：`packages/web/src/views/MergeView.vue`
 
-只读工具（`status` / `log` / `diff` / `show` / `graph` / `branch_list` / `tag_list` 等）未列入，因为它们不是「可执行操作」。`git_merge_preview` / `git_merge_rehearse` / `git_merge_survey` / `git_merge_order` / `git_mr_prepare` 属于只读预演，也未列入。
+只读工具（`status` / `log` / `diff` / `show` / `graph` / `branch_list` / `tag_list` 等）不计入写操作数；`git_merge_preview` / `git_merge_rehearse` / `git_merge_survey` / `git_merge_order` / `git_mr_prepare` 属只读预演，在第二节对照。`git_stash_show` 也只读，未计入状态页的 29 个写工具。
